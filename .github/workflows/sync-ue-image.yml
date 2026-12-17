@@ -155,7 +155,17 @@ jobs:
             exit 0
           fi
 
-          crane copy -j 2 "$SRC" "$DST_FULL"
+          for attempt in 1 2 3; do
+            if crane copy -j 1 "$SRC" "$DST_FULL"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "crane copy 3회 실패" >&2
+              exit 1
+            fi
+            echo "crane copy 실패 (시도 $attempt/3), 10초 후 재시도..."
+            sleep 10
+          done
           crane tag "$DST_FULL" "$TAG_MINOR"
           DIGEST=$(crane digest "$DST_FULL")
 

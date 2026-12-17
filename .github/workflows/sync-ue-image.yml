@@ -98,7 +98,11 @@ jobs:
           # Epic GHCR 로그인
           skopeo login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
           REG_HOST="${REGISTRY%%/*}"
-          skopeo login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          DEST_TLS_FLAG=""
+          if [[ "$REG_HOST" == *:* ]]; then
+            DEST_TLS_FLAG="--tls-verify=false"
+          fi
+          skopeo login $DEST_TLS_FLAG "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
 
           # 버전 해석 (latest 또는 major.minor -> 최신 major.minor.patch)
           FULL_VER=$(python3 - <<'PY'
@@ -148,7 +152,7 @@ jobs:
           echo "대상(고정): $DST_FULL"
           echo "대상(이동): $DST_MINOR"
 
-          if [ "$FORCE" != "true" ] && skopeo inspect "$DST_FULL" >/dev/null 2>&1; then
+          if [ "$FORCE" != "true" ] && skopeo inspect $DEST_TLS_FLAG "$DST_FULL" >/dev/null 2>&1; then
             echo "이미 존재하므로 복사 생략: $DST_FULL"
             {
               echo "### UE 이미지 동기화 (스킵)"
@@ -157,9 +161,15 @@ jobs:
             exit 0
           fi
 
-          skopeo copy --retry-times 3 "$SRC" "$DST_FULL"
-          skopeo copy --retry-times 3 "$DST_FULL" "$DST_MINOR"
-          DIGEST=$(skopeo inspect --format '{{.Digest}}' "$DST_FULL")
+          DEST_COPY_FLAG=""
+          SRC_COPY_FLAG=""
+          if [[ -n "$DEST_TLS_FLAG" ]]; then
+            DEST_COPY_FLAG="--dest-tls-verify=false"
+            SRC_COPY_FLAG="--src-tls-verify=false"
+          fi
+          skopeo copy --retry-times 3 $DEST_COPY_FLAG "$SRC" "$DST_FULL"
+          skopeo copy --retry-times 3 $SRC_COPY_FLAG $DEST_COPY_FLAG "$DST_FULL" "$DST_MINOR"
+          DIGEST=$(skopeo inspect $DEST_TLS_FLAG --format '{{.Digest}}' "$DST_FULL")
 
           {
             echo "### UE 이미지 동기화 완료"

@@ -125,9 +125,17 @@ jobs:
           fi
 
           REG_HOST="${REGISTRY%%/*}"
-          skopeo login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          TLS_FLAG=""
+          DEST_COPY_FLAG=""
+          SRC_COPY_FLAG=""
+          if [[ "$REG_HOST" == *:* ]]; then
+            TLS_FLAG="--tls-verify=false"
+            DEST_COPY_FLAG="--dest-tls-verify=false"
+            SRC_COPY_FLAG="--src-tls-verify=false"
+          fi
+          skopeo login $TLS_FLAG "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
 
-          if skopeo inspect "docker://${TARGET_IMAGE}" >/dev/null 2>&1; then
+          if skopeo inspect $TLS_FLAG "docker://${TARGET_IMAGE}" >/dev/null 2>&1; then
             echo "내부 레지스트리 이미지 확인 완료: ${TARGET_IMAGE}"
             exit 0
           fi
@@ -165,9 +173,9 @@ jobs:
           SRC="docker://ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
           DST_FULL="docker://${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
           DST_TARGET="docker://${TARGET_IMAGE}"
-          skopeo copy --retry-times 3 "$SRC" "$DST_FULL"
+          skopeo copy --retry-times 3 $DEST_COPY_FLAG "$SRC" "$DST_FULL"
           if [ "$DST_FULL" != "$DST_TARGET" ]; then
-            skopeo copy --retry-times 3 "$DST_FULL" "$DST_TARGET"
+            skopeo copy --retry-times 3 $SRC_COPY_FLAG $DEST_COPY_FLAG "$DST_FULL" "$DST_TARGET"
           fi
 
   build-and-test:

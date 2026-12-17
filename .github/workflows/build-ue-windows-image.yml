@@ -96,7 +96,7 @@ jobs:
           $env:UE4DOCKER_USERNAME = $env:EPIC_USER
           $env:UE4DOCKER_PASSWORD = $env:EPIC_TOKEN
 
-          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$($env:UE_VER)-release" --no-full --no-engine
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$($env:UE_VER)-release" --no-full
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2022"

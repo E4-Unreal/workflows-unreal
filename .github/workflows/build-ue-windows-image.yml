@@ -96,7 +96,24 @@ jobs:
           $env:UE4DOCKER_USERNAME = $env:EPIC_USER
           $env:UE4DOCKER_PASSWORD = $env:EPIC_TOKEN
 
-          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --visual-studio 2022 --exclude debug --exclude templates --exclude ddc --no-full
+          $prereqDir = Join-Path $env:RUNNER_TEMP "ue4-prereqs-win11sdk"
+          New-Item -ItemType Directory -Path $prereqDir -Force | Out-Null
+          $prereqDockerfile = Join-Path $prereqDir "Dockerfile"
+          @(
+            '# escape=`'
+            'ARG NAMESPACE'
+            'ARG PREREQS_TAG'
+            'FROM ${NAMESPACE}/ue4-base-build-prerequisites:${PREREQS_TAG}'
+            'SHELL ["cmd", "/S", "/C"]'
+            'RUN powershell -NoProfile -ExecutionPolicy Bypass -Command "' +
+              '$ErrorActionPreference = ''Stop''; ' +
+              'Invoke-WebRequest -Uri ''https://aka.ms/vs/17/release/vs_buildtools.exe'' -OutFile \"$env:TEMP\vs_buildtools.exe\"; ' +
+              '$p = Start-Process -NoNewWindow -PassThru -Wait -FilePath \"$env:TEMP\vs_buildtools.exe\" -ArgumentList @(''modify'',''--quiet'',''--wait'',''--norestart'',''--nocache'',''--installPath'',''C:\BuildTools'',''--add'',''Microsoft.VisualStudio.Component.Windows11SDK.26100'',''--add'',''Microsoft.Net.Component.4.8.TargetingPack'',''--add'',''Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL''); ' +
+              'if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw \"vs_buildtools exit $($p.ExitCode)\" }; ' +
+              'Remove-Item -LiteralPath \"$env:TEMP\vs_buildtools.exe\" -Force"'
+          ) | Set-Content -Path $prereqDockerfile -Encoding ascii
+
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --visual-studio 2022 --exclude debug --exclude templates --exclude ddc --no-full --prerequisites-dockerfile $prereqDockerfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2025"

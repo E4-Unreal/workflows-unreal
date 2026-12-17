@@ -63,7 +63,7 @@ concurrency:
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'vm-windows-xlarge' }}
-    timeout-minutes: 480
+    timeout-minutes: 1440
     steps:
       - name: 도구 확인 및 ue4-docker 설치
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
               'Remove-Item -LiteralPath \"$env:TEMP\vs_buildtools.exe\" -Force"'
           ) | Set-Content -Path $prereqDockerfile -Encoding ascii
 
-          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --visual-studio 2022 --exclude debug --exclude templates --exclude ddc --no-full --prerequisites-dockerfile $prereqDockerfile
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --visual-studio 2022 --exclude debug --exclude templates --exclude ddc --no-full --prerequisites-dockerfile $prereqDockerfile --opt "buildgraph_args=-set:WithWin64NoPCH=false -set:WithClient=false -set:WithServer=false"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2025"

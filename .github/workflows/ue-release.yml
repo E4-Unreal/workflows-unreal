@@ -1,0 +1,524 @@
+name: UE CD (Package + Artifacts + Release)
+
+on:
+  workflow_call:
+    inputs:
+      uproject_path:
+        description: 저장소 루트 기준 .uproject 경로
+        required: true
+        type: string
+      targets:
+        description: 패키징 대상 OS JSON 배열 (예. '["Win64"]', '["Win64","Linux"]')
+        required: false
+        default: '["Win64"]'
+        type: string
+      configuration:
+        description: 패키징 빌드 구성 (Shipping | Development)
+        required: false
+        default: Shipping
+        type: string
+      registry:
+        description: UE 컨테이너 레지스트리 경로
+        required: true
+        type: string
+      linux_variant:
+        description: Linux UE 이미지 variant
+        required: false
+        default: dev-slim
+        type: string
+      windows_variant:
+        description: Windows UE 이미지 variant
+        required: false
+        default: dev-minimal
+        type: string
+      artifacts_endpoint:
+        description: 사설 S3 아티팩트 저장소 주소
+        required: true
+        type: string
+      artifacts_bucket:
+        description: S3 버킷 이름
+        required: false
+        default: unreal
+        type: string
+      keep_dev:
+        description: 보관할 최신 개발판 개수 (정식판은 영구 보관)
+        required: false
+        default: 5
+        type: number
+      max_parallel_actions:
+        description: UBT 최대 병렬 컴파일 수
+        required: false
+        default: 4
+        type: number
+      runner_light:
+        description: 경량 작업 러너
+        required: false
+        default: arc-linux-low
+        type: string
+      runner_linux:
+        description: Linux 패키징 러너
+        required: false
+        default: arc-linux-xlarge
+        type: string
+      runner_windows:
+        description: Win64 패키징 러너
+        required: false
+        default: vm-windows-xlarge
+        type: string
+    secrets:
+      UE_REGISTRY_USER:
+        required: true
+      UE_REGISTRY_TOKEN:
+        required: true
+      EPIC_GHCR_USER:
+        required: false
+      EPIC_GHCR_TOKEN:
+        required: false
+      ARTIFACTS_ACCESS_KEY:
+        required: true
+      ARTIFACTS_SECRET_KEY:
+        required: true
+
+permissions:
+  # 개발판·정식판 GitHub Release·태그 생성 및 개발판 정리에 쓰기 권한 필요
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 15
+    outputs:
+      label: ${{ steps.ver.outputs.label }}
+      is_release: ${{ steps.ver.outputs.is_release }}
+      next: ${{ steps.ver.outputs.next }}
+      engine_version: ${{ steps.uproj.outputs.engine_version }}
+      project_name: ${{ steps.uproj.outputs.project_name }}
+      targets: ${{ steps.uproj.outputs.targets }}
+      linux_image: ${{ steps.uproj.outputs.linux_image }}
+      linux_needs_mirror: ${{ steps.uproj.outputs.linux_needs_mirror }}
+      linux_source_image: ${{ steps.uproj.outputs.linux_source_image }}
+      linux_full_image: ${{ steps.uproj.outputs.linux_full_image }}
+      windows_image: ${{ steps.uproj.outputs.windows_image }}
+    steps:
+      - name: 전체 이력 체크아웃
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 판 계산 (E4-Actions/version)
+        id: ver
+        uses: E4-Actions/workflows/actions/version@v1
+
+      - name: .uproject · 타겟 · 이미지 해석
+        id: uproj
+        env:
+          UPROJECT_PATH: ${{ inputs.uproject_path }}
+          TARGETS_JSON: ${{ inputs.targets }}
+          REGISTRY: ${{ inputs.registry }}
+          LINUX_VARIANT: ${{ inputs.linux_variant }}
+          WIN_VARIANT: ${{ inputs.windows_variant }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+          EPIC_USER: ${{ secrets.EPIC_GHCR_USER }}
+          EPIC_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          eval "$(python3 - <<'PY'
+          import json, os, pathlib, re, shlex, sys
+
+          p = pathlib.Path(os.environ["UPROJECT_PATH"])
+          if not p.is_file():
+              sys.stderr.write(f".uproject 없음: {p}\n")
+              sys.exit(1)
+          data = json.loads(p.read_text(encoding="utf-8"))
+          assoc = str(data.get("EngineAssociation", "")).strip()
+          if not re.fullmatch(r"\d+\.\d+(\.\d+)?", assoc):
+              sys.stderr.write(f"지원하지 않는 EngineAssociation: {assoc!r}\n")
+              sys.exit(1)
+
+          targets = json.loads(os.environ["TARGETS_JSON"])
+          if not isinstance(targets, list) or not targets:
+              sys.stderr.write("targets 는 비어 있지 않은 JSON 배열이어야 합니다.\n")
+              sys.exit(1)
+          for t in targets:
+              if t not in ("Linux", "Win64"):
+                  sys.stderr.write(f"지원하지 않는 타겟: {t!r} (허용: Linux, Win64)\n")
+                  sys.exit(1)
+
+          reg = os.environ["REGISTRY"].strip()
+          lin_img = f"{reg}:{os.environ['LINUX_VARIANT'].strip()}-linux-{assoc}"
+          win_img = f"{reg}:{os.environ['WIN_VARIANT'].strip()}-windows-{assoc}"
+          print(f"export ENGINE_VER={shlex.quote(assoc)}")
+          print(f"export PROJECT_NAME={shlex.quote(p.stem)}")
+          print(f"export TARGETS_CLEAN={shlex.quote(json.dumps(targets))}")
+          print(f"export LINUX_IMAGE={shlex.quote(lin_img)}")
+          print(f"export WINDOWS_IMAGE={shlex.quote(win_img)}")
+          PY
+          )"
+
+          LINUX_MIRROR="false"
+          LINUX_SRC=""
+          LINUX_FULL=""
+          if [[ "$TARGETS_CLEAN" == *'"Linux"'* ]]; then
+            if ! command -v crane >/dev/null 2>&1; then
+              curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" \
+                | sudo tar -xz -C /usr/local/bin crane
+            fi
+            REG_HOST="${REGISTRY%%/*}"
+            crane auth login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+            if ! crane digest "$LINUX_IMAGE" >/dev/null 2>&1; then
+              [[ -n "$EPIC_USER" && -n "$EPIC_TOKEN" ]] || { echo "Linux 이미지 없음 및 EPIC_GHCR_TOKEN 미제공"; exit 1; }
+              crane auth login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+              FULL_VER=$(python3 - <<'PY'
+          import os, re, subprocess, sys
+          req = os.environ["ENGINE_VER"]
+          variant = os.environ["LINUX_VARIANT"]
+          if re.fullmatch(r"\d+\.\d+\.\d+", req):
+              print(req)
+              sys.exit(0)
+          out = subprocess.check_output(["crane", "ls", "ghcr.io/epicgames/unreal-engine"], text=True)
+          pat = re.compile(rf"^{re.escape(variant)}-({re.escape(req)}\.\d+)$")
+          matches = [m.group(1) for line in out.splitlines() if (m := pat.match(line.strip()))]
+          if not matches:
+              sys.stderr.write(f"Epic GHCR에서 {variant}-{req}.x 태그를 찾을 수 없습니다.\n")
+              sys.exit(1)
+          print(sorted(matches, key=lambda v: tuple(int(x) for x in v.split(".")))[-1])
+          PY
+              )
+              LINUX_MIRROR="true"
+              LINUX_SRC="ghcr.io/epicgames/unreal-engine:${LINUX_VARIANT}-${FULL_VER}"
+              LINUX_FULL="${REGISTRY}:${LINUX_VARIANT}-linux-${FULL_VER}"
+            fi
+          fi
+
+          {
+            echo "engine_version=${ENGINE_VER}"
+            echo "project_name=${PROJECT_NAME}"
+            echo "targets=${TARGETS_CLEAN}"
+            echo "linux_image=${LINUX_IMAGE}"
+            echo "linux_needs_mirror=${LINUX_MIRROR}"
+            echo "linux_source_image=${LINUX_SRC}"
+            echo "linux_full_image=${LINUX_FULL}"
+            echo "windows_image=${WINDOWS_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
+
+  package-linux:
+    needs: plan
+    if: ${{ contains(needs.plan.outputs.targets, '"Linux"') }}
+    runs-on: ${{ inputs.runner_linux }}
+    timeout-minutes: 180
+    outputs:
+      filename: ${{ steps.pack.outputs.filename }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Linux UE 이미지 준비
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+          NEEDS_MIRROR: ${{ needs.plan.outputs.linux_needs_mirror }}
+          SOURCE_IMAGE: ${{ needs.plan.outputs.linux_source_image }}
+          FULL_IMAGE: ${{ needs.plan.outputs.linux_full_image }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+          EPIC_USER: ${{ secrets.EPIC_GHCR_USER }}
+          EPIC_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          REG_HOST="${REGISTRY%%/*}"
+          docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          if [ "$NEEDS_MIRROR" = "true" ]; then
+            docker login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+            docker pull "$SOURCE_IMAGE"
+            docker tag "$SOURCE_IMAGE" "$FULL_IMAGE"
+            docker tag "$SOURCE_IMAGE" "$IMAGE"
+            docker push "$FULL_IMAGE"
+            [ "$FULL_IMAGE" != "$IMAGE" ] && docker push "$IMAGE"
+          else
+            docker pull "$IMAGE"
+          fi
+
+      - name: Linux 패키징 및 아티팩트 업로드
+        id: pack
+        env:
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+          UPROJECT_REL: ${{ inputs.uproject_path }}
+          PROJECT_NAME: ${{ needs.plan.outputs.project_name }}
+          CONFIG: ${{ inputs.configuration }}
+          LABEL: ${{ needs.plan.outputs.label }}
+          MAX_PARALLEL: ${{ inputs.max_parallel_actions }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ inputs.artifacts_bucket }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ue-ci-home BuildArchive
+          cat > .ue-ci-home/BuildConfiguration.xml <<EOF
+          <?xml version="1.0" encoding="utf-8" ?>
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+            <ParallelExecutor>
+              <MaxProcessorCount>${MAX_PARALLEL}</MaxProcessorCount>
+              <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
+            </ParallelExecutor>
+          </Configuration>
+          EOF
+          chmod -R a+rwX "${GITHUB_WORKSPACE}"
+
+          DDC_ARGS=""
+          if [ -d /ue-ddc ]; then
+            DDC_ARGS="-v /ue-ddc:/ue-ddc"
+            DDC_FLAG="-DDC-LocalDataCachePath=/ue-ddc"
+          else
+            DDC_FLAG=""
+          fi
+
+          # shellcheck disable=SC2086
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "${GITHUB_WORKSPACE}/.ue-ci-home/BuildConfiguration.xml:/home/ue4/.config/Unreal Engine/UnrealBuildTool/BuildConfiguration.xml:ro" \
+            ${DDC_ARGS} \
+            -w /workspace \
+            "$IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              /home/ue4/UnrealEngine/Engine/Build/BatchFiles/RunUAT.sh BuildCookRun \
+                -project="/workspace/'"$UPROJECT_REL"'" \
+                -platform=Linux \
+                -clientconfig="'"$CONFIG"'" \
+                -build -cook -stage -pak -archive \
+                -archivedirectory=/workspace/BuildArchive \
+                -nop4 -utf8output -installed -buildmachine '"$DDC_FLAG"'
+            '
+
+          ARCHIVE_NAME="${PROJECT_NAME}-Linux-${CONFIG}-${LABEL}.tar.gz"
+          tar -C BuildArchive -czf "$ARCHIVE_NAME" .
+          SHA256=$(sha256sum "$ARCHIVE_NAME" | awk '{print $1}')
+
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          ARCHIVE_FILE="$ARCHIVE_NAME" SHA256_VAL="$SHA256" uv run --with boto3 python3 - <<'PY'
+          import os, boto3
+          s3 = boto3.client(
+              "s3",
+              endpoint_url=os.environ["ENDPOINT"],
+              aws_access_key_id=os.environ["ACCESS_KEY"],
+              aws_secret_access_key=os.environ["SECRET_KEY"],
+          )
+          key = f"{os.environ['REPO_NAME']}/{os.environ['LABEL']}/{os.environ['ARCHIVE_FILE']}"
+          s3.upload_file(os.environ["ARCHIVE_FILE"], os.environ["BUCKET"], key)
+          print(f"Uploaded s3://{os.environ['BUCKET']}/{key}")
+          PY
+
+          echo "filename=${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+  package-win64:
+    needs: plan
+    if: ${{ contains(needs.plan.outputs.targets, '"Win64"') }}
+    runs-on: ${{ inputs.runner_windows }}
+    timeout-minutes: 180
+    outputs:
+      filename: ${{ steps.pack.outputs.filename }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Win64 패키징 및 아티팩트 업로드
+        id: pack
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          REGISTRY: ${{ inputs.registry }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+          UPROJECT_REL: ${{ inputs.uproject_path }}
+          PROJECT_NAME: ${{ needs.plan.outputs.project_name }}
+          CONFIG: ${{ inputs.configuration }}
+          LABEL: ${{ needs.plan.outputs.label }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ inputs.artifacts_bucket }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $regHost = $env:REGISTRY.Split('/')[0]
+          $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker pull $env:IMAGE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\BuildArchive" | Out-Null
+          $uprojectWin = $env:UPROJECT_REL.Replace('/', '\')
+
+          docker run --rm `
+            -v "${env:GITHUB_WORKSPACE}:C:\workspace" `
+            -w "C:\workspace" `
+            $env:IMAGE `
+            powershell -NoProfile -Command "
+              & 'C:\UnrealEngine\Engine\Build\BatchFiles\RunUAT.bat' BuildCookRun ``
+                -project='C:\workspace\$uprojectWin' ``
+                -platform=Win64 ``
+                -clientconfig='$env:CONFIG' ``
+                -build -cook -stage -pak -iostore -compressed -prereqs -archive ``
+                -archivedirectory='C:\workspace\BuildArchive' ``
+                -nop4 -utf8output -installed -buildmachine
+              exit `$LASTEXITCODE
+            "
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $archiveName = "$($env:PROJECT_NAME)-Win64-$($env:CONFIG)-$($env:LABEL).zip"
+          Compress-Archive -Path "$env:GITHUB_WORKSPACE\BuildArchive\*" -DestinationPath "$env:GITHUB_WORKSPACE\$archiveName" -Force
+          $sha = (Get-FileHash "$env:GITHUB_WORKSPACE\$archiveName" -Algorithm SHA256).Hash.ToLower()
+
+          $env:ARCHIVE_FILE = $archiveName
+          uv run --with boto3 python -c @"
+          import os, boto3
+          s3 = boto3.client(
+              's3',
+              endpoint_url=os.environ['ENDPOINT'],
+              aws_access_key_id=os.environ['ACCESS_KEY'],
+              aws_secret_access_key=os.environ['SECRET_KEY'],
+          )
+          key = f"{os.environ['REPO_NAME']}/{os.environ['LABEL']}/{os.environ['ARCHIVE_FILE']}"
+          s3.upload_file(os.environ['ARCHIVE_FILE'], os.environ['BUCKET'], key)
+          print(f'Uploaded s3://{os.environ["BUCKET"]}/{key}')
+          "@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "filename=$archiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  release-and-prune:
+    needs: [plan, package-linux, package-win64]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.package-linux.result == 'success' || needs.package-linux.result == 'skipped') &&
+      (needs.package-win64.result == 'success' || needs.package-win64.result == 'skipped') &&
+      (needs.package-linux.result == 'success' || needs.package-win64.result == 'success')
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 20
+    steps:
+      - name: gh CLI 준비
+        run: |
+          if ! command -v gh >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cli/cli/releases/download/v2.67.0/gh_2.67.0_linux_amd64.tar.gz \
+              | sudo tar -xz --strip-components=2 -C /usr/local/bin gh_2.67.0_linux_amd64/bin/gh
+          fi
+
+      - name: GitHub Release 생성 및 개발판 보관 정리
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          SHA: ${{ github.sha }}
+          LABEL: ${{ needs.plan.outputs.label }}
+          IS_RELEASE: ${{ needs.plan.outputs.is_release }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          LINUX_FILE: ${{ needs.package-linux.outputs.filename }}
+          LINUX_SHA: ${{ needs.package-linux.outputs.sha256 }}
+          WIN_FILE: ${{ needs.package-win64.outputs.filename }}
+          WIN_SHA: ${{ needs.package-win64.outputs.sha256 }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ inputs.artifacts_bucket }}
+          KEEP_DEV: ${{ inputs.keep_dev }}
+          ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_RELEASE" = "true" ]; then
+            TAG="v${LABEL}"
+            TITLE="v${LABEL}"
+            PRERELEASE_FLAG=""
+          else
+            TAG="dev-${LABEL}"
+            TITLE="${LABEL} (dev)"
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          NOTES_FILE=$(mktemp)
+          {
+            echo "## UE ${ENGINE_VER} 빌드 아티팩트"
+            echo ""
+            if [ -n "$WIN_FILE" ]; then
+              echo "- **Win64**: [${WIN_FILE}](${ENDPOINT}/${BUCKET}/${REPO_NAME}/${LABEL}/${WIN_FILE})"
+              echo "  - SHA256: \`${WIN_SHA}\`"
+            fi
+            if [ -n "$LINUX_FILE" ]; then
+              echo "- **Linux**: [${LINUX_FILE}](${ENDPOINT}/${BUCKET}/${REPO_NAME}/${LABEL}/${LINUX_FILE})"
+              echo "  - SHA256: \`${LINUX_SHA}\`"
+            fi
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "$REPO" --title "$TITLE" --notes-file "$NOTES_FILE"
+          else
+            # shellcheck disable=SC2086
+            gh release create "$TAG" -R "$REPO" --target "$SHA" --title "$TITLE" --notes-file "$NOTES_FILE" $PRERELEASE_FLAG
+          fi
+
+          if [ "$IS_RELEASE" = "true" ]; then
+            echo "정식판(${TAG})이므로 개발판 정리를 건너뜁니다."
+            exit 0
+          fi
+
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+
+          uv run --with boto3 python3 - <<'PY'
+          import json, os, re, subprocess, boto3
+
+          repo = os.environ["REPO"]
+          repo_name = os.environ["REPO_NAME"]
+          keep = int(os.environ["KEEP_DEV"])
+          bucket = os.environ["BUCKET"]
+
+          out = subprocess.check_output(
+              ["gh", "release", "list", "-R", repo, "--limit", "100", "--json", "tagName,isPrerelease,createdAt"],
+              text=True,
+          )
+          releases = json.loads(out)
+          dev_releases = [
+              r for r in releases
+              if r.get("isPrerelease") and r.get("tagName", "").startswith("dev-")
+          ]
+          dev_releases.sort(key=lambda r: r.get("createdAt", ""), reverse=True)
+          to_delete = dev_releases[keep:]
+
+          s3 = boto3.client(
+              "s3",
+              endpoint_url=os.environ["ENDPOINT"],
+              aws_access_key_id=os.environ["ACCESS_KEY"],
+              aws_secret_access_key=os.environ["SECRET_KEY"],
+          )
+
+          for r in to_delete:
+              tag = r["tagName"]
+              label = tag[4:]  # strip "dev-"
+              if re.fullmatch(r"\d+\.\d+\.\d+", label):
+                  continue  # 정식판 보호
+              print(f"오래된 개발판 삭제: {tag}")
+              prefix = f"{repo_name}/{label}/"
+              resp = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+              objs = [{"Key": o["Key"]} for o in resp.get("Contents", [])]
+              if objs:
+                  s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
+              subprocess.run(
+                  ["gh", "release", "delete", tag, "-R", repo, "--yes", "--cleanup-tag"],
+                  check=False,
+              )
+          PY

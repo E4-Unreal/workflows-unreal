@@ -63,7 +63,7 @@ concurrency:
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'vm-windows-xlarge' }}
-    timeout-minutes: 1440
+    timeout-minutes: 2880
     steps:
       - name: 도구 확인 및 ue4-docker 설치
         shell: pwsh

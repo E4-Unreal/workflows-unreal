@@ -72,7 +72,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:PATH = "C:\Program Files\uv;C:\Program Files\docker;C:\Program Files\Git\cmd;$env:PATH"
-          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker diagnostics
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker info
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: UE Windows 이미지 빌드 및 Push
@@ -96,10 +96,10 @@ jobs:
           $env:UE4DOCKER_USERNAME = $env:EPIC_USER
           $env:UE4DOCKER_PASSWORD = $env:EPIC_TOKEN
 
-          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --no-full
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --visual-studio 2022 --exclude debug --exclude templates --exclude ddc --no-full
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2022"
+          $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2025"
           if (-not (docker image inspect $srcImg 2>$null)) {
             $srcImg = (docker images --format "{{.Repository}}:{{.Tag}}" "adamrehn/ue4-minimal" | Select-Object -First 1)
           }
@@ -112,6 +112,10 @@ jobs:
           $dstFull = "$($env:REGISTRY):dev-minimal-windows-$($env:UE_VER)"
           $dstMinor = "$($env:REGISTRY):dev-minimal-windows-$minorVer"
           docker tag $srcImg $dstFull
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker tag $srcImg $dstMinor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker push $dstFull
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker push $dstMinor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

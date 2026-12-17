@@ -22,6 +22,35 @@ on:
         required: false
         default: ''
         type: string
+  workflow_call:
+    inputs:
+      version:
+        description: 빌드할 UE 버전 (예. 5.9.0)
+        required: true
+        type: string
+      ue4_docker_version:
+        description: ue4-docker 패키지 버전 또는 git ref
+        required: false
+        default: '0.0.124'
+        type: string
+      runner:
+        description: Windows Docker 빌드 러너 라벨
+        required: false
+        default: vm-windows-xlarge
+        type: string
+      registry:
+        description: 대상 컨테이너 레지스트리 경로
+        required: true
+        type: string
+    secrets:
+      UE_REGISTRY_USER:
+        required: true
+      UE_REGISTRY_TOKEN:
+        required: true
+      EPIC_GHCR_USER:
+        required: true
+      EPIC_GHCR_TOKEN:
+        required: true
 
 permissions:
   # 워크플로 실행만 필요하므로 읽기 전용

@@ -383,7 +383,7 @@ jobs:
           $sha = (Get-FileHash "$env:GITHUB_WORKSPACE\$archiveName" -Algorithm SHA256).Hash.ToLower()
 
           $env:ARCHIVE_FILE = $archiveName
-          uv run --with boto3 python -c @"
+          @'
           import os, boto3
           s3 = boto3.client(
               's3',
@@ -393,8 +393,8 @@ jobs:
           )
           key = f"{os.environ['REPO_NAME']}/{os.environ['LABEL']}/{os.environ['ARCHIVE_FILE']}"
           s3.upload_file(os.environ['ARCHIVE_FILE'], os.environ['BUCKET'], key)
-          print(f'Uploaded s3://{os.environ["BUCKET"]}/{key}')
-          "@
+          print(f"Uploaded s3://{os.environ['BUCKET']}/{key}")
+          '@ | uv run --with boto3 python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           "filename=$archiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

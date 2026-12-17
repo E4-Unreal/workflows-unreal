@@ -105,10 +105,10 @@ jobs:
           registry = os.environ["REGISTRY"].strip()
           image = f"{registry}:{variant}-linux-{assoc}"
 
-          print(f"ENGINE_VER={shlex.quote(assoc)}")
-          print(f"PROJECT_NAME={shlex.quote(proj)}")
-          print(f"TEST_FILTER={shlex.quote(tfilter)}")
-          print(f"TARGET_IMAGE={shlex.quote(image)}")
+          print(f"export ENGINE_VER={shlex.quote(assoc)}")
+          print(f"export PROJECT_NAME={shlex.quote(proj)}")
+          print(f"export TEST_FILTER={shlex.quote(tfilter)}")
+          print(f"export TARGET_IMAGE={shlex.quote(image)}")
           PY
           )"
 

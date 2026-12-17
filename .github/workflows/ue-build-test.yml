@@ -132,6 +132,8 @@ jobs:
             TLS_FLAG="--tls-verify=false"
             DEST_COPY_FLAG="--dest-tls-verify=false"
             SRC_COPY_FLAG="--src-tls-verify=false"
+            sudo mkdir -p /etc/containers/registries.conf.d
+            printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$REG_HOST" | sudo tee /etc/containers/registries.conf.d/custom-insecure.conf >/dev/null
           fi
           skopeo login $TLS_FLAG "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
 

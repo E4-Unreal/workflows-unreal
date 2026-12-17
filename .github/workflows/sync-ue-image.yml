@@ -42,7 +42,7 @@ on:
       runner:
         description: 실행 러너 라벨
         required: false
-        default: arc-linux-low
+        default: arc-linux-xlarge
         type: string
       force:
         description: 이미 존재해도 덮어쓰기
@@ -69,8 +69,8 @@ concurrency:
 
 jobs:
   sync:
-    runs-on: ${{ inputs.runner || vars.RUNNER_LIGHT || 'arc-linux-low' }}
-    timeout-minutes: 60
+    runs-on: ${{ inputs.runner || vars.RUNNER_BUILD || 'arc-linux-xlarge' }}
+    timeout-minutes: 90
     if: ${{ (inputs.registry || vars.UE_REGISTRY) != '' }}
     steps:
       - name: 도구 확인 및 crane 설치
@@ -80,7 +80,7 @@ jobs:
               | sudo tar -xz -C /usr/local/bin crane
           fi
 
-      - name: 버전 해석 및 미러링
+      - name: 버전 해석 및 Docker pull/push 미러링
         env:
           REQ_VERSION: ${{ inputs.version || 'latest' }}
           VARIANT: ${{ inputs.variant || 'dev-slim' }}
@@ -140,11 +140,11 @@ jobs:
           MINOR_VER="${FULL_VER%.*}"
           SRC="ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
           DST_FULL="${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
-          TAG_MINOR="${VARIANT}-linux-${MINOR_VER}"
+          DST_MINOR="${REGISTRY}:${VARIANT}-linux-${MINOR_VER}"
 
           echo "원본: $SRC"
           echo "대상(고정): $DST_FULL"
-          echo "대상(이동): ${REGISTRY}:${TAG_MINOR}"
+          echo "대상(이동): $DST_MINOR"
 
           if [ "$FORCE" != "true" ] && crane digest "$DST_FULL" >/dev/null 2>&1; then
             echo "이미 존재하므로 복사 생략: $DST_FULL"
@@ -155,23 +155,19 @@ jobs:
             exit 0
           fi
 
-          for attempt in 1 2 3; do
-            if crane copy -j 1 "$SRC" "$DST_FULL"; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "crane copy 3회 실패" >&2
-              exit 1
-            fi
-            echo "crane copy 실패 (시도 $attempt/3), 10초 후 재시도..."
-            sleep 10
-          done
-          crane tag "$DST_FULL" "$TAG_MINOR"
+          docker login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+          docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+
+          docker pull "$SRC"
+          docker tag "$SRC" "$DST_FULL"
+          docker tag "$SRC" "$DST_MINOR"
+          docker push "$DST_FULL"
+          docker push "$DST_MINOR"
           DIGEST=$(crane digest "$DST_FULL")
 
           {
             echo "### UE 이미지 동기화 완료"
             echo "- 원본: \`${SRC}\`"
-            echo "- 대상: \`${DST_FULL}\`, \`${REGISTRY}:${TAG_MINOR}\`"
+            echo "- 대상: \`${DST_FULL}\`, \`${DST_MINOR}\`"
             echo "- Digest: \`${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"

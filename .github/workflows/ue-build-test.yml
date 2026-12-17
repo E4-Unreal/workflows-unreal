@@ -58,12 +58,15 @@ permissions:
 jobs:
   resolve:
     runs-on: ${{ inputs.runner_light }}
-    timeout-minutes: 45
+    timeout-minutes: 10
     outputs:
       engine_version: ${{ steps.parse.outputs.engine_version }}
       project_name: ${{ steps.parse.outputs.project_name }}
       test_filter: ${{ steps.parse.outputs.test_filter }}
       image: ${{ steps.parse.outputs.image }}
+      needs_mirror: ${{ steps.parse.outputs.needs_mirror }}
+      source_image: ${{ steps.parse.outputs.source_image }}
+      full_target_image: ${{ steps.parse.outputs.full_target_image }}
     steps:
       - name: .uproject 체크아웃
         uses: actions/checkout@v4
@@ -72,7 +75,7 @@ jobs:
             ${{ inputs.uproject_path }}
           sparse-checkout-cone-mode: false
 
-      - name: 엔진 버전 파싱 및 이미지 확인
+      - name: 엔진 버전 파싱 및 레지스트리 확인
         id: parse
         env:
           UPROJECT_PATH: ${{ inputs.uproject_path }}
@@ -112,13 +115,6 @@ jobs:
           PY
           )"
 
-          {
-            echo "engine_version=${ENGINE_VER}"
-            echo "project_name=${PROJECT_NAME}"
-            echo "test_filter=${TEST_FILTER}"
-            echo "image=${TARGET_IMAGE}"
-          } >> "$GITHUB_OUTPUT"
-
           if ! command -v crane >/dev/null 2>&1; then
             curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" \
               | sudo tar -xz -C /usr/local/bin crane
@@ -127,20 +123,20 @@ jobs:
           REG_HOST="${REGISTRY%%/*}"
           crane auth login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
 
+          NEEDS_MIRROR="false"
+          SOURCE_IMAGE=""
+          FULL_TARGET_IMAGE=""
+
           if crane digest "${TARGET_IMAGE}" >/dev/null 2>&1; then
             echo "내부 레지스트리 이미지 확인 완료: ${TARGET_IMAGE}"
-            exit 0
-          fi
-
-          if [[ -z "$EPIC_USER" || -z "$EPIC_TOKEN" ]]; then
-            echo "이미지 없음(${TARGET_IMAGE}) 및 EPIC_GHCR_TOKEN 미제공으로 자동 미러링 불가"
-            exit 1
-          fi
-
-          echo "내부 레지스트리에 ${TARGET_IMAGE} 없음 -> Epic GHCR에서 자동 미러링 시작"
-          crane auth login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
-
-          FULL_VER=$(python3 - <<'PY'
+          else
+            if [[ -z "$EPIC_USER" || -z "$EPIC_TOKEN" ]]; then
+              echo "이미지 없음(${TARGET_IMAGE}) 및 EPIC_GHCR_TOKEN 미제공으로 자동 미러링 불가"
+              exit 1
+            fi
+            echo "내부 레지스트리에 ${TARGET_IMAGE} 없음 -> Epic GHCR 최신 패치 버전 해석"
+            crane auth login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+            FULL_VER=$(python3 - <<'PY'
           import os, re, subprocess, sys
 
           req = os.environ["ENGINE_VER"]
@@ -160,24 +156,21 @@ jobs:
               sys.exit(1)
           print(sorted(matches, key=lambda v: tuple(int(x) for x in v.split(".")))[-1])
           PY
-          )
-
-          SRC="ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
-          DST_FULL="${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
-          for attempt in 1 2 3; do
-            if crane copy -j 1 "$SRC" "$DST_FULL"; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "crane copy 3회 실패" >&2
-              exit 1
-            fi
-            echo "crane copy 실패 (시도 $attempt/3), 10초 후 재시도..."
-            sleep 10
-          done
-          if [ "$DST_FULL" != "$TARGET_IMAGE" ]; then
-            crane tag "$DST_FULL" "${TARGET_IMAGE##*:}"
+            )
+            NEEDS_MIRROR="true"
+            SOURCE_IMAGE="ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
+            FULL_TARGET_IMAGE="${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
           fi
+
+          {
+            echo "engine_version=${ENGINE_VER}"
+            echo "project_name=${PROJECT_NAME}"
+            echo "test_filter=${TEST_FILTER}"
+            echo "image=${TARGET_IMAGE}"
+            echo "needs_mirror=${NEEDS_MIRROR}"
+            echo "source_image=${SOURCE_IMAGE}"
+            echo "full_target_image=${FULL_TARGET_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
 
   build-and-test:
     needs: resolve
@@ -189,17 +182,35 @@ jobs:
         with:
           submodules: recursive
 
-      - name: UE 컨테이너 이미지 준비
+      - name: UE 컨테이너 이미지 준비 및 필요 시 미러링
         env:
           REGISTRY: ${{ inputs.registry }}
           IMAGE: ${{ needs.resolve.outputs.image }}
+          NEEDS_MIRROR: ${{ needs.resolve.outputs.needs_mirror }}
+          SOURCE_IMAGE: ${{ needs.resolve.outputs.source_image }}
+          FULL_TARGET_IMAGE: ${{ needs.resolve.outputs.full_target_image }}
           REG_USER: ${{ secrets.UE_REGISTRY_USER }}
           REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+          EPIC_USER: ${{ secrets.EPIC_GHCR_USER }}
+          EPIC_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
         run: |
           set -euo pipefail
           REG_HOST="${REGISTRY%%/*}"
           docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
-          docker pull "$IMAGE"
+
+          if [ "$NEEDS_MIRROR" = "true" ]; then
+            echo "Epic GHCR에서 pull 후 내부 레지스트리에 미러링: $SOURCE_IMAGE -> $IMAGE"
+            docker login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+            docker pull "$SOURCE_IMAGE"
+            docker tag "$SOURCE_IMAGE" "$FULL_TARGET_IMAGE"
+            docker tag "$SOURCE_IMAGE" "$IMAGE"
+            docker push "$FULL_TARGET_IMAGE"
+            if [ "$FULL_TARGET_IMAGE" != "$IMAGE" ]; then
+              docker push "$IMAGE"
+            fi
+          else
+            docker pull "$IMAGE"
+          fi
 
       - name: Linux 컴파일 및 자동화 테스트
         env:

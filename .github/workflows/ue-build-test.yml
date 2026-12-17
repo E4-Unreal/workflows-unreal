@@ -221,8 +221,8 @@ jobs:
           MAX_PARALLEL: ${{ inputs.max_parallel_actions }}
         run: |
           set -euo pipefail
-          mkdir -p .ue-ci-home/.config/Unreal\ Engine/UnrealBuildTool TestResults
-          cat > .ue-ci-home/.config/Unreal\ Engine/UnrealBuildTool/BuildConfiguration.xml <<EOF
+          mkdir -p .ue-ci-home TestResults
+          cat > .ue-ci-home/BuildConfiguration.xml <<EOF
           <?xml version="1.0" encoding="utf-8" ?>
           <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
             <ParallelExecutor>
@@ -231,6 +231,7 @@ jobs:
             </ParallelExecutor>
           </Configuration>
           EOF
+          chmod -R a+rwX "${GITHUB_WORKSPACE}"
 
           DDC_ARGS=""
           if [ -d /ue-ddc ]; then
@@ -240,13 +241,11 @@ jobs:
             DDC_FLAG=""
           fi
 
-          # 호스트 작업 디렉토리와 DDC를 컨테이너 내부 uid로 실행
+          # 컨테이너 기본 사용자(ue4)로 실행해야 /home/ue4/UnrealEngine 실행 권한이 보장됨
           # shellcheck disable=SC2086
           docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            -e HOME=/ue-home \
             -v "${GITHUB_WORKSPACE}:/workspace" \
-            -v "${GITHUB_WORKSPACE}/.ue-ci-home:/ue-home" \
+            -v "${GITHUB_WORKSPACE}/.ue-ci-home/BuildConfiguration.xml:/home/ue4/.config/Unreal Engine/UnrealBuildTool/BuildConfiguration.xml:ro" \
             ${DDC_ARGS} \
             -w /workspace \
             "$IMAGE" \

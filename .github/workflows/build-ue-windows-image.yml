@@ -71,13 +71,15 @@ jobs:
           UE4_DOCKER_VER: ${{ inputs.ue4_docker_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          pip install --upgrade "ue4-docker==$env:UE4_DOCKER_VER"
-          ue4-docker diagnostics
+          $env:PATH = "C:\Program Files\uv;C:\Program Files\docker;C:\Program Files\Git\cmd;$env:PATH"
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: UE Windows 이미지 빌드 및 Push
         shell: pwsh
         env:
           UE_VER: ${{ inputs.version }}
+          UE4_DOCKER_VER: ${{ inputs.ue4_docker_version }}
           REGISTRY: ${{ inputs.registry || vars.UE_REGISTRY }}
           REG_USER: ${{ secrets.UE_REGISTRY_USER }}
           REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
@@ -85,6 +87,7 @@ jobs:
           EPIC_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
+          $env:PATH = "C:\Program Files\uv;C:\Program Files\docker;C:\Program Files\Git\cmd;$env:PATH"
           if (-not $env:REGISTRY) { throw "registry 입력 또는 vars.UE_REGISTRY 가 필요합니다." }
           $parts = $env:UE_VER.Split('.')
           if ($parts.Count -lt 2) { throw "지원하지 않는 버전 형식: $env:UE_VER" }
@@ -93,7 +96,7 @@ jobs:
           $env:UE4DOCKER_USERNAME = $env:EPIC_USER
           $env:UE4DOCKER_PASSWORD = $env:EPIC_TOKEN
 
-          ue4-docker build "$($env:UE_VER)-release" --no-full --no-engine
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$($env:UE_VER)-release" --no-full --no-engine
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2022"

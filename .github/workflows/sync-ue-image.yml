@@ -73,11 +73,11 @@ jobs:
     timeout-minutes: 60
     if: ${{ (inputs.registry || vars.UE_REGISTRY) != '' }}
     steps:
-      - name: 도구 확인 및 skopeo 설치
+      - name: 도구 확인 및 crane 설치
         run: |
-          if ! command -v skopeo >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq skopeo
+          if ! command -v crane >/dev/null 2>&1; then
+            curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" \
+              | sudo tar -xz -C /usr/local/bin crane
           fi
 
       - name: 버전 해석 및 미러링
@@ -95,20 +95,12 @@ jobs:
           [[ -n "$EPIC_USER" && -n "$EPIC_TOKEN" ]] || { echo "EPIC_GHCR_USER/TOKEN 누락"; exit 1; }
           [[ -n "$REG_USER" && -n "$REG_TOKEN" ]] || { echo "UE_REGISTRY_USER/TOKEN 누락"; exit 1; }
 
-          # Epic GHCR 로그인
-          skopeo login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+          crane auth login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
           REG_HOST="${REGISTRY%%/*}"
-          DEST_TLS_FLAG=""
-          if [[ "$REG_HOST" == *:* ]]; then
-            DEST_TLS_FLAG="--tls-verify=false"
-            sudo mkdir -p /etc/containers/registries.conf.d
-            printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$REG_HOST" | sudo tee /etc/containers/registries.conf.d/custom-insecure.conf >/dev/null
-          fi
-          skopeo login $DEST_TLS_FLAG "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          crane auth login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
 
-          # 버전 해석 (latest 또는 major.minor -> 최신 major.minor.patch)
           FULL_VER=$(python3 - <<'PY'
-          import json, os, re, subprocess, sys
+          import os, re, subprocess, sys
 
           req = os.environ["REQ_VERSION"].strip()
           variant = os.environ["VARIANT"].strip()
@@ -119,10 +111,10 @@ jobs:
               sys.exit(0)
 
           out = subprocess.check_output(
-              ["skopeo", "list-tags", "docker://ghcr.io/epicgames/unreal-engine"],
+              ["crane", "ls", "ghcr.io/epicgames/unreal-engine"],
               text=True,
           )
-          tags = json.loads(out).get("Tags", [])
+          tags = [line.strip() for line in out.splitlines() if line.strip()]
 
           def ver_key(v):
               return tuple(int(x) for x in v.split("."))
@@ -146,36 +138,30 @@ jobs:
           )
 
           MINOR_VER="${FULL_VER%.*}"
-          SRC="docker://ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
-          DST_FULL="docker://${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
-          DST_MINOR="docker://${REGISTRY}:${VARIANT}-linux-${MINOR_VER}"
+          SRC="ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
+          DST_FULL="${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
+          TAG_MINOR="${VARIANT}-linux-${MINOR_VER}"
 
           echo "원본: $SRC"
           echo "대상(고정): $DST_FULL"
-          echo "대상(이동): $DST_MINOR"
+          echo "대상(이동): ${REGISTRY}:${TAG_MINOR}"
 
-          if [ "$FORCE" != "true" ] && skopeo inspect $DEST_TLS_FLAG "$DST_FULL" >/dev/null 2>&1; then
+          if [ "$FORCE" != "true" ] && crane digest "$DST_FULL" >/dev/null 2>&1; then
             echo "이미 존재하므로 복사 생략: $DST_FULL"
             {
               echo "### UE 이미지 동기화 (스킵)"
-              echo "- 이미 보유 중: \`${REGISTRY}:${VARIANT}-linux-${FULL_VER}\`"
+              echo "- 이미 보유 중: \`${DST_FULL}\`"
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          DEST_COPY_FLAG=""
-          SRC_COPY_FLAG=""
-          if [[ -n "$DEST_TLS_FLAG" ]]; then
-            DEST_COPY_FLAG="--dest-tls-verify=false"
-            SRC_COPY_FLAG="--src-tls-verify=false"
-          fi
-          skopeo copy --retry-times 3 $DEST_COPY_FLAG "$SRC" "$DST_FULL"
-          skopeo copy --retry-times 3 $SRC_COPY_FLAG $DEST_COPY_FLAG "$DST_FULL" "$DST_MINOR"
-          DIGEST=$(skopeo inspect $DEST_TLS_FLAG --format '{{.Digest}}' "$DST_FULL")
+          crane copy -j 2 "$SRC" "$DST_FULL"
+          crane tag "$DST_FULL" "$TAG_MINOR"
+          DIGEST=$(crane digest "$DST_FULL")
 
           {
             echo "### UE 이미지 동기화 완료"
-            echo "- 원본: \`ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}\`"
-            echo "- 대상: \`${REGISTRY}:${VARIANT}-linux-${FULL_VER}\`, \`${REGISTRY}:${VARIANT}-linux-${MINOR_VER}\`"
+            echo "- 원본: \`${SRC}\`"
+            echo "- 대상: \`${DST_FULL}\`, \`${REGISTRY}:${TAG_MINOR}\`"
             echo "- Digest: \`${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"

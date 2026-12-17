@@ -119,25 +119,15 @@ jobs:
             echo "image=${TARGET_IMAGE}"
           } >> "$GITHUB_OUTPUT"
 
-          if ! command -v skopeo >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq skopeo
+          if ! command -v crane >/dev/null 2>&1; then
+            curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" \
+              | sudo tar -xz -C /usr/local/bin crane
           fi
 
           REG_HOST="${REGISTRY%%/*}"
-          TLS_FLAG=""
-          DEST_COPY_FLAG=""
-          SRC_COPY_FLAG=""
-          if [[ "$REG_HOST" == *:* ]]; then
-            TLS_FLAG="--tls-verify=false"
-            DEST_COPY_FLAG="--dest-tls-verify=false"
-            SRC_COPY_FLAG="--src-tls-verify=false"
-            sudo mkdir -p /etc/containers/registries.conf.d
-            printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$REG_HOST" | sudo tee /etc/containers/registries.conf.d/custom-insecure.conf >/dev/null
-          fi
-          skopeo login $TLS_FLAG "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          crane auth login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
 
-          if skopeo inspect $TLS_FLAG "docker://${TARGET_IMAGE}" >/dev/null 2>&1; then
+          if crane digest "${TARGET_IMAGE}" >/dev/null 2>&1; then
             echo "내부 레지스트리 이미지 확인 완료: ${TARGET_IMAGE}"
             exit 0
           fi
@@ -148,10 +138,10 @@ jobs:
           fi
 
           echo "내부 레지스트리에 ${TARGET_IMAGE} 없음 -> Epic GHCR에서 자동 미러링 시작"
-          skopeo login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
+          crane auth login ghcr.io -u "$EPIC_USER" --password-stdin <<<"$EPIC_TOKEN"
 
           FULL_VER=$(python3 - <<'PY'
-          import json, os, re, subprocess, sys
+          import os, re, subprocess, sys
 
           req = os.environ["ENGINE_VER"]
           variant = os.environ["VARIANT"]
@@ -159,10 +149,10 @@ jobs:
               print(req)
               sys.exit(0)
           out = subprocess.check_output(
-              ["skopeo", "list-tags", "docker://ghcr.io/epicgames/unreal-engine"],
+              ["crane", "ls", "ghcr.io/epicgames/unreal-engine"],
               text=True,
           )
-          tags = json.loads(out).get("Tags", [])
+          tags = [line.strip() for line in out.splitlines() if line.strip()]
           pat = re.compile(rf"^{re.escape(variant)}-({re.escape(req)}\.\d+)$")
           matches = [m.group(1) for t in tags if (m := pat.match(t))]
           if not matches:
@@ -172,12 +162,11 @@ jobs:
           PY
           )
 
-          SRC="docker://ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
-          DST_FULL="docker://${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
-          DST_TARGET="docker://${TARGET_IMAGE}"
-          skopeo copy --retry-times 3 $DEST_COPY_FLAG "$SRC" "$DST_FULL"
-          if [ "$DST_FULL" != "$DST_TARGET" ]; then
-            skopeo copy --retry-times 3 $SRC_COPY_FLAG $DEST_COPY_FLAG "$DST_FULL" "$DST_TARGET"
+          SRC="ghcr.io/epicgames/unreal-engine:${VARIANT}-${FULL_VER}"
+          DST_FULL="${REGISTRY}:${VARIANT}-linux-${FULL_VER}"
+          crane copy -j 2 "$SRC" "$DST_FULL"
+          if [ "$DST_FULL" != "$TARGET_IMAGE" ]; then
+            crane tag "$DST_FULL" "${TARGET_IMAGE##*:}"
           fi
 
   build-and-test:

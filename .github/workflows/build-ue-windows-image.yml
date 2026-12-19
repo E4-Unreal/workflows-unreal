@@ -22,6 +22,26 @@ on:
         required: false
         default: ''
         type: string
+      base_tag:
+        description: Windows 베이스 이미지 태그 (예. ltsc2025)
+        required: false
+        default: 'ltsc2025'
+        type: string
+      visual_studio:
+        description: Visual Studio 버전 (예. 2022)
+        required: false
+        default: '2022'
+        type: string
+      windows_sdk:
+        description: Windows 11 SDK 빌드 번호 (예. 26100)
+        required: false
+        default: '26100'
+        type: string
+      force_rebuild_prereqs:
+        description: prerequisites 이미지 캐시 무시 후 재빌드
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       version:
@@ -42,6 +62,26 @@ on:
         description: 대상 컨테이너 레지스트리 경로
         required: true
         type: string
+      base_tag:
+        description: Windows 베이스 이미지 태그 (예. ltsc2025)
+        required: false
+        default: 'ltsc2025'
+        type: string
+      visual_studio:
+        description: Visual Studio 버전 (예. 2022)
+        required: false
+        default: '2022'
+        type: string
+      windows_sdk:
+        description: Windows 11 SDK 빌드 번호 (예. 26100)
+        required: false
+        default: '26100'
+        type: string
+      force_rebuild_prereqs:
+        description: prerequisites 이미지 캐시 무시 후 재빌드
+        required: false
+        default: false
+        type: boolean
     secrets:
       UE_REGISTRY_USER:
         required: true
@@ -81,6 +121,10 @@ jobs:
           UE_VER: ${{ inputs.version }}
           UE4_DOCKER_VER: ${{ inputs.ue4_docker_version }}
           REGISTRY: ${{ inputs.registry || vars.UE_REGISTRY }}
+          BASE_TAG: ${{ inputs.base_tag || 'ltsc2025' }}
+          VS_VER: ${{ inputs.visual_studio || '2022' }}
+          WIN_SDK: ${{ inputs.windows_sdk || '26100' }}
+          FORCE_REBUILD_PREREQS: ${{ inputs.force_rebuild_prereqs }}
           REG_USER: ${{ secrets.UE_REGISTRY_USER }}
           REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
           EPIC_USER: ${{ secrets.EPIC_GHCR_USER }}
@@ -93,6 +137,46 @@ jobs:
           if ($parts.Count -lt 2) { throw "지원하지 않는 버전 형식: $env:UE_VER" }
           $minorVer = "$($parts[0]).$($parts[1])"
 
+          $regHost = $env:REGISTRY.Split('/')[0]
+          $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $prereqLocalTag = "$($env:BASE_TAG)-vs$($env:VS_VER)"
+          $localBase = "adamrehn/ue4-base-build-prerequisites:$prereqLocalTag"
+          $localFull = "adamrehn/ue4-build-prerequisites:$prereqLocalTag"
+          $remoteBase = "$($env:REGISTRY):prereqs-base-windows-$prereqLocalTag"
+          $remoteFull = "$($env:REGISTRY):prereqs-windows-$prereqLocalTag-sdk$($env:WIN_SDK)"
+
+          if ($env:FORCE_REBUILD_PREREQS -eq 'true') {
+            docker rmi $localFull 2>$null | Out-Null
+            docker rmi $localBase 2>$null | Out-Null
+          }
+
+          $prereqsReady = $false
+          docker image inspect $localFull 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0 -and $env:FORCE_REBUILD_PREREQS -ne 'true') {
+            $prereqsReady = $true
+          }
+
+          if (-not $prereqsReady -and $env:FORCE_REBUILD_PREREQS -ne 'true') {
+            Write-Host "레지스트리에서 완성본 prerequisites 확인: $remoteFull"
+            docker pull $remoteFull
+            if ($LASTEXITCODE -eq 0) {
+              docker tag $remoteFull $localFull
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              docker tag $remoteFull $localBase
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $prereqsReady = $true
+            } else {
+              Write-Host "완성본 캐시 없음. 베이스 prerequisites 확인: $remoteBase"
+              docker pull $remoteBase
+              if ($LASTEXITCODE -eq 0) {
+                docker tag $remoteBase $localBase
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              }
+            }
+          }
+
           $env:UE4DOCKER_USERNAME = $env:EPIC_USER
           $env:UE4DOCKER_PASSWORD = $env:EPIC_TOKEN
 
@@ -104,27 +188,42 @@ jobs:
             'ARG NAMESPACE'
             'ARG PREREQS_TAG'
             'FROM ${NAMESPACE}/ue4-base-build-prerequisites:${PREREQS_TAG}'
+            "LABEL com.e4unreal.basetag=`"$($env:BASE_TAG)`" com.e4unreal.vs=`"$($env:VS_VER)`" com.e4unreal.winsdk=`"$($env:WIN_SDK)`""
             'SHELL ["cmd", "/S", "/C"]'
             'RUN powershell -NoProfile -ExecutionPolicy Bypass -Command "' +
               '$ErrorActionPreference = ''Stop''; ' +
               'Invoke-WebRequest -Uri ''https://aka.ms/vs/17/release/vs_buildtools.exe'' -OutFile \"$env:TEMP\vs_buildtools.exe\"; ' +
-              '$p = Start-Process -NoNewWindow -PassThru -Wait -FilePath \"$env:TEMP\vs_buildtools.exe\" -ArgumentList @(''modify'',''--quiet'',''--wait'',''--norestart'',''--nocache'',''--installPath'',''C:\BuildTools'',''--add'',''Microsoft.VisualStudio.Component.Windows11SDK.26100'',''--add'',''Microsoft.Net.Component.4.8.TargetingPack'',''--add'',''Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL''); ' +
+              '$p = Start-Process -NoNewWindow -PassThru -Wait -FilePath \"$env:TEMP\vs_buildtools.exe\" -ArgumentList @(''modify'',''--quiet'',''--wait'',''--norestart'',''--nocache'',''--installPath'',''C:\BuildTools'',''--add'',''Microsoft.VisualStudio.Component.Windows11SDK.' + $env:WIN_SDK + ''',''--add'',''Microsoft.Net.Component.4.8.TargetingPack'',''--add'',''Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL''); ' +
               'if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw \"vs_buildtools exit $($p.ExitCode)\" }; ' +
               'Remove-Item -LiteralPath \"$env:TEMP\vs_buildtools.exe\" -Force"'
           ) | Set-Content -Path $prereqDockerfile -Encoding ascii
 
-          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --visual-studio 2022 --exclude debug --exclude templates --exclude ddc --no-full --prerequisites-dockerfile $prereqDockerfile --opt "buildgraph_args=-set:WithWin64NoPCH=false -set:WithClient=false -set:WithServer=false -set:ExtraCompileArgs=-NoUBA"
+          if (-not $prereqsReady) {
+            uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --target build-prerequisites --visual-studio "$env:VS_VER" -basetag "$env:BASE_TAG" --prerequisites-dockerfile $prereqDockerfile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            docker image inspect $localBase 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              docker tag $localBase $remoteBase
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              docker push $remoteBase
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            docker tag $localFull $remoteFull
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            docker push $remoteFull
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --target minimal --visual-studio "$env:VS_VER" -basetag "$env:BASE_TAG" --exclude debug --exclude templates --exclude ddc --prerequisites-dockerfile $prereqDockerfile --opt "buildgraph_args=-set:WithWin64NoPCH=false -set:WithClient=false -set:WithServer=false -set:ExtraCompileArgs=-NoUBA"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-ltsc2025"
+          $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-$($env:BASE_TAG)"
           if (-not (docker image inspect $srcImg 2>$null)) {
             $srcImg = (docker images --format "{{.Repository}}:{{.Tag}}" "adamrehn/ue4-minimal" | Select-Object -First 1)
           }
           if (-not $srcImg) { throw "빌드된 ue4-minimal 이미지를 찾을 수 없습니다." }
-
-          $regHost = $env:REGISTRY.Split('/')[0]
-          $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $dstFull = "$($env:REGISTRY):dev-minimal-windows-$($env:UE_VER)"
           $dstMinor = "$($env:REGISTRY):dev-minimal-windows-$minorVer"

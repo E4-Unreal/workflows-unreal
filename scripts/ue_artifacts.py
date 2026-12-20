@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-DEV_TAG_RE = re.compile(r"^(?:dev-)?(\d+)\.(\d+)\.(\d+)\.dev(\d+)-g([0-9a-f]+)$")
+DEV_TAG_RE = re.compile(r"^(?:dev-|v)?(\d+)\.(\d+)\.(\d+)\.dev(\d+)-g([0-9a-f]+)$")
 RELEASE_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 
 MULTIPART_THRESHOLD = 64 * 1024 * 1024

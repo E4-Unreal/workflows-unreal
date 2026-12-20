@@ -170,10 +170,9 @@ jobs:
           print(f"run_win64={'true' if run_win64 else 'false'}")
           PY
 
-  # workflow_check: allow skipped-propagation
   test-linux:
     needs: plan
-    if: ${{ needs.plan.outputs.run_linux == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_linux == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner_linux }}
     timeout-minutes: 120
     permissions:
@@ -297,10 +296,9 @@ jobs:
           path: app/TestResults/
           if-no-files-found: ignore
 
-  # workflow_check: allow skipped-propagation
   test-win64:
     needs: plan
-    if: ${{ needs.plan.outputs.run_win64 == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_win64 == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner_windows }}
     timeout-minutes: 150
     permissions:

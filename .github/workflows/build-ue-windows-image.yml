@@ -219,11 +219,13 @@ jobs:
           uvx --from "ue4-docker==$env:UE4_DOCKER_VER" ue4-docker build "$env:UE_VER" --target minimal --visual-studio "$env:VS_VER" -basetag "$env:BASE_TAG" --exclude debug --exclude templates --exclude ddc --prerequisites-dockerfile $prereqDockerfile --opt "buildgraph_args=-set:WithWin64NoPCH=false -set:WithClient=false -set:WithServer=false -set:ExtraCompileArgs=-NoUBA"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-$($env:BASE_TAG)"
-          if (-not (docker image inspect $srcImg 2>$null)) {
-            $srcImg = (docker images --format "{{.Repository}}:{{.Tag}}" "adamrehn/ue4-minimal" | Select-Object -First 1)
+          $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)-$prereqLocalTag"
+          docker image inspect $srcImg 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            $srcImg = "adamrehn/ue4-minimal:$($env:UE_VER)"
+            docker image inspect $srcImg 2>$null | Out-Null
           }
-          if (-not $srcImg) { throw "빌드된 ue4-minimal 이미지를 찾을 수 없습니다." }
+          if ($LASTEXITCODE -ne 0) { throw "빌드된 ue4-minimal 이미지를 찾을 수 없습니다: $srcImg" }
 
           $dstFull = "$($env:REGISTRY):dev-minimal-windows-$($env:UE_VER)"
           $dstMinor = "$($env:REGISTRY):dev-minimal-windows-$minorVer"

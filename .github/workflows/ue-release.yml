@@ -156,6 +156,16 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
+      - name: git-lfs 준비
+        if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+        run: |
+          set -euo pipefail
+          if ! command -v git-lfs >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq git-lfs
+            git lfs install --skip-repo
+          fi
+
       - name: 대상 저장소 체크아웃
         uses: actions/checkout@v4
         with:
@@ -392,6 +402,23 @@ jobs:
           ref: ${{ inputs.workflows_ref }}
           path: .ue-workflows
           persist-credentials: false
+
+      - name: git-lfs 준비
+        if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command git-lfs -ErrorAction SilentlyContinue)) {
+            $ver = "3.6.1"
+            $zip = Join-Path $env:RUNNER_TEMP "git-lfs.zip"
+            $dir = Join-Path $env:RUNNER_TEMP "git-lfs-bin"
+            Invoke-WebRequest -Uri "https://github.com/git-lfs/git-lfs/releases/download/v${ver}/git-lfs-windows-amd64-v${ver}.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $exeDir = Split-Path -Parent (Get-ChildItem -Path $dir -Recurse -Filter "git-lfs.exe" | Select-Object -First 1 -ExpandProperty FullName)
+            $exeDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$exeDir;$env:PATH"
+            git lfs install --skip-repo
+          }
 
       - name: 대상 저장소 체크아웃
         uses: actions/checkout@v4

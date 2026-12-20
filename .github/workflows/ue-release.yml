@@ -465,7 +465,7 @@ jobs:
           & docker @testArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          python .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml
+          uv run --script .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host "=== 2. Win64 패키징 ==="

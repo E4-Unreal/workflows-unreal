@@ -1,0 +1,93 @@
+name: UE Prune Dev Releases
+
+on:
+  workflow_call:
+    inputs:
+      keep:
+        description: 유지할 최신 개발판 개수
+        required: false
+        type: number
+        default: 5
+      dry_run:
+        description: true면 삭제하지 않고 대상 목록만 출력
+        required: false
+        type: boolean
+        default: true
+      artifacts_endpoint:
+        description: 사설 S3(MinIO) 아티팩트 저장소 주소
+        required: true
+        type: string
+      artifacts_bucket:
+        description: S3 버킷 이름
+        required: false
+        type: string
+        default: unreal
+      workflows_ref:
+        description: 보조 스크립트를 받을 E4-Unreal/workflows-unreal ref
+        required: false
+        type: string
+        default: v1
+      runner_light:
+        description: 경량 작업 러너 라벨
+        required: false
+        type: string
+        default: arc-linux-low
+    secrets:
+      ARTIFACTS_ACCESS_KEY:
+        required: true
+      ARTIFACTS_SECRET_KEY:
+        required: true
+
+permissions:
+  contents: write # 오래된 개발판 Release·태그 삭제
+
+jobs:
+  prune:
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 15
+    permissions:
+      contents: write # 오래된 개발판 Release·태그 삭제
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: gh CLI 준비
+        run: |
+          if ! command -v gh >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cli/cli/releases/download/v2.67.0/gh_2.67.0_linux_amd64.tar.gz \
+              | sudo tar -xz --strip-components=2 -C /usr/local/bin gh_2.67.0_linux_amd64/bin/gh
+          fi
+
+      - name: 오래된 개발판 정리 실행
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ inputs.artifacts_bucket }}
+          KEEP: ${{ inputs.keep }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          ARGS=(
+            --repo "$REPO"
+            --repo-name "$REPO_NAME"
+            --endpoint "$ENDPOINT"
+            --bucket "$BUCKET"
+            --keep "$KEEP"
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          uv run --script .ue-workflows/scripts/ue_artifacts.py prune "${ARGS[@]}"

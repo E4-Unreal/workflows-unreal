@@ -1,0 +1,395 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["boto3>=1.35"]
+# ///
+"""UE 패키징 아티팩트 S3(MinIO) 멀티파트 업로드·승격·개발판 정리 CLI."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+DEV_TAG_RE = re.compile(r"^(?:dev-)?(\d+)\.(\d+)\.(\d+)\.dev(\d+)-g([0-9a-f]+)$")
+RELEASE_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
+
+MULTIPART_THRESHOLD = 64 * 1024 * 1024
+MULTIPART_CHUNKSIZE = 64 * 1024 * 1024
+MAX_CONCURRENCY = 4
+
+
+def _utf8_streams() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+
+def _make_s3_client(endpoint: str) -> Any:
+    import boto3
+    from botocore.config import Config
+
+    access_key = os.environ.get("ARTIFACTS_ACCESS_KEY") or os.environ.get("AWS_ACCESS_KEY_ID")
+    secret_key = os.environ.get("ARTIFACTS_SECRET_KEY") or os.environ.get("AWS_SECRET_ACCESS_KEY")
+    if not access_key or not secret_key:
+        raise ValueError("S3 인증 실패: ARTIFACTS_ACCESS_KEY/ARTIFACTS_SECRET_KEY 누락")
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        config=Config(connect_timeout=30, read_timeout=300, retries={"max_attempts": 3}),
+    )
+
+
+def _transfer_config() -> Any:
+    from boto3.s3.transfer import TransferConfig
+
+    return TransferConfig(
+        multipart_threshold=MULTIPART_THRESHOLD,
+        multipart_chunksize=MULTIPART_CHUNKSIZE,
+        max_concurrency=MAX_CONCURRENCY,
+    )
+
+
+def sha256_file(path: Path) -> str:
+    """파일 SHA256 계산."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_dev_sort_key(tag: str, created_at: str = "") -> tuple[int, int, int, int, str] | None:
+    """개발판 태그 숫자 정렬 키 반환 (정식판·비대상은 None)."""
+    if RELEASE_TAG_RE.fullmatch(tag):
+        return None
+    match = DEV_TAG_RE.fullmatch(tag)
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+        int(match.group(4)),
+        created_at,
+    )
+
+
+def strip_dev_prefix(tag: str) -> str:
+    """구 dev- 접두사 제거해 S3 폴더 라벨 추출."""
+    return tag[4:] if tag.startswith("dev-") else tag
+
+
+def select_prune_targets(releases: list[dict[str, Any]], keep: int) -> list[dict[str, Any]]:
+    """최신 keep개 초과 개발판 삭제 후보 선정 (숫자 튜플 내림차순)."""
+    candidates: list[tuple[tuple[int, int, int, int, str], dict[str, Any]]] = []
+    for rel in releases:
+        if not rel.get("isPrerelease"):
+            continue
+        tag = str(rel.get("tagName", ""))
+        key = parse_dev_sort_key(tag, str(rel.get("createdAt", "")))
+        if key is None:
+            continue
+        candidates.append((key, rel))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return [rel for _, rel in candidates[keep:]]
+
+
+def _list_prefix_objects(s3: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
+    objects: list[dict[str, Any]] = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        objects.extend(page.get("Contents", []))
+    return objects
+
+
+def _run_gh(args: list[str]) -> str:
+    proc = subprocess.run(
+        ["gh", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    )
+    return proc.stdout
+
+
+def cmd_upload(args: argparse.Namespace, s3: Any | None = None) -> dict[str, Any]:
+    """대용량 아티팩트 멀티파트 업로드."""
+    file_path: Path = args.file
+    if not file_path.is_file():
+        raise FileNotFoundError(f"아티팩트 조회 실패: {file_path} 없음")
+
+    size_bytes = file_path.stat().st_size
+    digest = sha256_file(file_path)
+    key = f"{args.repo_name}/{args.label}/{file_path.name}"
+    client = s3 or _make_s3_client(args.endpoint)
+    client.upload_file(
+        str(file_path),
+        args.bucket,
+        key,
+        ExtraArgs={"Metadata": {"sha256": digest}},
+        Config=_transfer_config(),
+    )
+    result = {
+        "ok": True,
+        "bucket": args.bucket,
+        "key": key,
+        "filename": file_path.name,
+        "size_bytes": size_bytes,
+        "sha256": digest,
+        "url": f"{args.endpoint.rstrip('/')}/{args.bucket}/{key}",
+    }
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as fh:
+            fh.write(f"filename={file_path.name}\n")
+            fh.write(f"sha256={digest}\n")
+            fh.write(f"size_bytes={size_bytes}\n")
+    return result
+
+
+def _parse_release_sha256_map(body: str) -> dict[str, str]:
+    """Release 본문에서 파일명→SHA256 매핑 추출."""
+    mapping: dict[str, str] = {}
+    current_file = ""
+    file_re = re.compile(r"\[([^\]]+\.(?:zip|tar\.gz))\]\(")
+    sha_re = re.compile(r"SHA256:\s*`([0-9a-f]{64})`")
+    for line in body.splitlines():
+        m_file = file_re.search(line)
+        if m_file:
+            current_file = m_file.group(1)
+            continue
+        m_sha = sha_re.search(line)
+        if m_sha and current_file:
+            mapping[current_file] = m_sha.group(1)
+            current_file = ""
+    return mapping
+
+
+def cmd_promote(
+    args: argparse.Namespace,
+    s3: Any | None = None,
+    gh_runner: Any = _run_gh,
+) -> dict[str, Any]:
+    """같은 커밋 개발판 아티팩트를 정식판 경로로 멀티파트 복사 승격."""
+    dev_label: str = args.dev_label
+    release_tag: str = args.release_tag
+    expected_sha: str = args.expected_sha
+
+    rel_json = gh_runner(
+        ["release", "view", dev_label, "-R", args.repo, "--json", "tagName,targetCommitish,body"]
+    )
+    rel_data = json.loads(rel_json)
+    rel_sha = str(rel_data.get("targetCommitish", ""))
+    if (
+        expected_sha
+        and rel_sha
+        and not rel_sha.startswith(expected_sha[:7])
+        and rel_sha != expected_sha
+    ):
+        tag_sha = gh_runner(
+            ["api", f"repos/{args.repo}/git/ref/tags/{dev_label}", "--jq", ".object.sha"]
+        ).strip()
+        if tag_sha != expected_sha:
+            raise ValueError(
+                f"개발판 커밋 검증 실패: {dev_label} ({tag_sha}) != 요청 커밋 ({expected_sha})"
+            )
+
+    sha_map = _parse_release_sha256_map(str(rel_data.get("body", "")))
+    client = s3 or _make_s3_client(args.endpoint)
+    src_prefix = f"{args.repo_name}/{dev_label}/"
+    src_objs = _list_prefix_objects(client, args.bucket, src_prefix)
+    if not src_objs:
+        raise ValueError(f"개발판 아티팩트 조회 실패: s3://{args.bucket}/{src_prefix} 객체 없음")
+
+    promoted: list[dict[str, Any]] = []
+    win_file = ""
+    win_sha = ""
+    linux_file = ""
+    linux_sha = ""
+
+    for obj in src_objs:
+        src_key = str(obj["Key"])
+        src_name = Path(src_key).name
+        if not src_name:
+            continue
+        dst_name = src_name.replace(dev_label, release_tag)
+        dst_key = f"{args.repo_name}/{release_tag}/{dst_name}"
+
+        head = client.head_object(Bucket=args.bucket, Key=src_key)
+        digest = head.get("Metadata", {}).get("sha256") or sha_map.get(src_name, "")
+        extra = (
+            {"Metadata": {"sha256": digest}, "MetadataDirective": "REPLACE"}
+            if digest
+            else None
+        )
+        client.copy(
+            {"Bucket": args.bucket, "Key": src_key},
+            args.bucket,
+            dst_key,
+            ExtraArgs=extra,
+            Config=_transfer_config(),
+        )
+        promoted.append(
+            {
+                "source": src_key,
+                "target": dst_key,
+                "filename": dst_name,
+                "size_bytes": int(obj.get("Size", 0)),
+                "sha256": digest,
+            }
+        )
+        if "-Win64-" in dst_name:
+            win_file, win_sha = dst_name, digest
+        elif "-Linux-" in dst_name:
+            linux_file, linux_sha = dst_name, digest
+
+    result = {
+        "ok": True,
+        "dev_label": dev_label,
+        "release_tag": release_tag,
+        "promoted": promoted,
+        "win_file": win_file,
+        "win_sha": win_sha,
+        "linux_file": linux_file,
+        "linux_sha": linux_sha,
+    }
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as fh:
+            fh.write(f"win_file={win_file}\n")
+            fh.write(f"win_sha={win_sha}\n")
+            fh.write(f"linux_file={linux_file}\n")
+            fh.write(f"linux_sha={linux_sha}\n")
+    return result
+
+
+def cmd_prune(
+    args: argparse.Namespace,
+    s3: Any | None = None,
+    gh_runner: Any = _run_gh,
+) -> dict[str, Any]:
+    """최신 keep개 초과 개발판 Release·태그·S3 객체 정리."""
+    if args.keep <= 0:
+        raise ValueError(f"keep 검증 실패: 양의 정수 필요 ({args.keep})")
+
+    raw = gh_runner(
+        [
+            "release",
+            "list",
+            "-R",
+            args.repo,
+            "--limit",
+            "100",
+            "--json",
+            "tagName,isPrerelease,createdAt",
+        ]
+    )
+    releases = json.loads(raw)
+    targets = select_prune_targets(releases, args.keep)
+    client = s3 or _make_s3_client(args.endpoint)
+
+    deleted: list[dict[str, Any]] = []
+    total_reclaimed = 0
+
+    for rel in targets:
+        tag = str(rel["tagName"])
+        label = strip_dev_prefix(tag)
+        if RELEASE_TAG_RE.fullmatch(tag) or RELEASE_TAG_RE.fullmatch(label):
+            continue
+        prefix = f"{args.repo_name}/{label}/"
+        objs = _list_prefix_objects(client, args.bucket, prefix)
+        size_sum = sum(int(o.get("Size", 0)) for o in objs)
+        total_reclaimed += size_sum
+        if not args.dry_run:
+            if objs:
+                for i in range(0, len(objs), 1000):
+                    batch = [{"Key": o["Key"]} for o in objs[i : i + 1000]]
+                    client.delete_objects(Bucket=args.bucket, Delete={"Objects": batch})
+            gh_runner(["release", "delete", tag, "-R", args.repo, "--yes", "--cleanup-tag"])
+        deleted.append(
+            {
+                "tag": tag,
+                "label": label,
+                "s3_objects": len(objs),
+                "size_bytes": size_sum,
+            }
+        )
+
+    return {
+        "ok": True,
+        "dry_run": args.dry_run,
+        "keep": args.keep,
+        "delete_count": len(deleted),
+        "reclaimed_bytes": total_reclaimed,
+        "delete": deleted,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 인자 파서 생성."""
+    parser = argparse.ArgumentParser(
+        description="UE 패키징 아티팩트 S3(MinIO) 업로드·승격·개발판 정리 CLI",
+        epilog="예: uv run --script scripts/ue_artifacts.py prune --repo org/repo --repo-name repo --endpoint https://... --bucket unreal --keep 5 --dry-run",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_up = sub.add_parser("upload", help="아티팩트 멀티파트 업로드")
+    p_up.add_argument("--file", type=Path, required=True, help="업로드할 아카이브 파일 경로")
+    p_up.add_argument("--repo-name", required=True, help="S3 경로용 저장소 이름")
+    p_up.add_argument("--label", required=True, help="버전 라벨(폴더명)")
+    p_up.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
+    p_up.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
+    p_up.add_argument("--github-output", type=Path, default=None, help="GITHUB_OUTPUT 파일 경로")
+
+    p_pr = sub.add_parser("promote", help="개발판 아티팩트를 정식판 경로로 멀티파트 승격")
+    p_pr.add_argument("--repo", required=True, help="GitHub 저장소 (owner/name)")
+    p_pr.add_argument("--repo-name", required=True, help="S3 경로용 저장소 이름")
+    p_pr.add_argument("--dev-label", required=True, help="승격 원본 개발판 태그")
+    p_pr.add_argument("--release-tag", required=True, help="대상 정식판 태그 (vX.Y.Z)")
+    p_pr.add_argument("--expected-sha", default="", help="기대 커밋 SHA")
+    p_pr.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
+    p_pr.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
+    p_pr.add_argument("--github-output", type=Path, default=None, help="GITHUB_OUTPUT 파일 경로")
+
+    p_rm = sub.add_parser("prune", help="오래된 개발판 Release·태그·S3 객체 정리")
+    p_rm.add_argument("--repo", required=True, help="GitHub 저장소 (owner/name)")
+    p_rm.add_argument("--repo-name", required=True, help="S3 경로용 저장소 이름")
+    p_rm.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
+    p_rm.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
+    p_rm.add_argument("--keep", type=int, default=5, help="유지할 최신 개발판 개수")
+    p_rm.add_argument("--dry-run", action="store_true", help="삭제하지 않고 대상 목록만 출력")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 진입점."""
+    _utf8_streams()
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "upload":
+            out = cmd_upload(args)
+        elif args.command == "promote":
+            out = cmd_promote(args)
+        else:
+            out = cmd_prune(args)
+    except Exception as exc:
+        print(f"::error title=ue_artifacts::{exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

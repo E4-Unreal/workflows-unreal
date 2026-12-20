@@ -1,46 +1,47 @@
-name: UE CI (Lint + Build + Test)
+name: UE CI (PR Build + Test + Auto Merge)
 
 on:
   workflow_call:
     inputs:
-      uproject_path:
-        description: 저장소 루트 기준 .uproject 경로
-        required: true
-        type: string
-      test_filter:
-        description: Automation RunTests 필터 (비우면 <ProjectName>.)
+      pr_number:
+        description: 검사·자동 병합할 PR 번호 (빈 값이면 브랜치 검사만 수행)
         required: false
-        default: ''
         type: string
+        default: ''
+      attempt:
+        description: main 변경 시 재검사 시도 횟수
+        required: false
+        type: string
+        default: '0'
+      dispatch_workflow:
+        description: 재검사 시 workflow_dispatch로 부를 호출 워크플로 파일명
+        required: false
+        type: string
+        default: pr.yml
+      run_windows_test:
+        description: true면 ue.toml ci.targets와 무관하게 Win64 테스트 추가 실행
+        required: false
+        type: boolean
+        default: false
+      clean_cache:
+        description: true면 UBT 증분 캐시 복원을 건너뛰고 클린 빌드
+        required: false
+        type: boolean
+        default: false
       registry:
         description: UE 컨테이너 레지스트리 경로
         required: true
         type: string
-      variant:
-        description: Epic 이미지 variant
+      workflows_ref:
+        description: 보조 스크립트를 받을 E4-Unreal/workflows-unreal ref
         required: false
-        default: dev-slim
         type: string
-      build_only:
-        description: 컴파일만 수행하고 테스트 생략
-        required: false
-        default: false
-        type: boolean
-      max_parallel_actions:
-        description: UBT 최대 병렬 컴파일 수 (OOM 방지)
-        required: false
-        default: 4
-        type: number
+        default: v1
       runner_light:
-        description: 경량 검사용 러너
+        description: 경량 작업 러너 라벨
         required: false
+        type: string
         default: arc-linux-low
-        type: string
-      runner_build:
-        description: 빌드·테스트용 고사양 러너
-        required: false
-        default: arc-linux-xlarge
-        type: string
     secrets:
       UE_REGISTRY_USER:
         required: true
@@ -50,31 +51,446 @@ on:
         required: false
       EPIC_GHCR_TOKEN:
         required: false
+      DIST_APP_ID:
+        required: false
+      DIST_APP_PRIVATE_KEY:
+        required: false
 
 permissions:
-  # 체크아웃과 아티팩트 업로드에 읽기 권한만 사용
   contents: read
 
 jobs:
-  pr-title:
-    if: ${{ github.event_name == 'pull_request' }}
-    uses: E4-Actions/workflows/.github/workflows/pr-title.yml@v1
-    with:
-      runner: ${{ inputs.runner_light }}
+  prepare:
+    if: ${{ inputs.pr_number != '' }}
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # PR 제목·head·draft·포크 여부 조회
+    outputs:
+      pr_number: ${{ steps.prep.outputs.pr_number }}
+      base_sha: ${{ steps.prep.outputs.base_sha }}
+      head_sha: ${{ steps.prep.outputs.head_sha }}
+      draft: ${{ steps.prep.outputs.draft }}
+      auto_merge: ${{ steps.prep.outputs.auto_merge }}
+      run_ci: ${{ steps.prep.outputs.run_ci }}
+    steps:
+      - id: prep
+        uses: E4-Actions/workflows/actions/pr-prepare@v2
+        with:
+          token: ${{ github.token }}
+          pr_number: ${{ inputs.pr_number }}
+          base_branch: ${{ github.event.repository.default_branch || 'main' }}
 
-  ue-build-test:
-    uses: ./.github/workflows/ue-build-test.yml
-    with:
-      uproject_path: ${{ inputs.uproject_path }}
-      test_filter: ${{ inputs.test_filter }}
-      registry: ${{ inputs.registry }}
-      variant: ${{ inputs.variant }}
-      build_only: ${{ inputs.build_only }}
-      max_parallel_actions: ${{ inputs.max_parallel_actions }}
-      runner_light: ${{ inputs.runner_light }}
-      runner_build: ${{ inputs.runner_build }}
-    secrets:
-      UE_REGISTRY_USER: ${{ secrets.UE_REGISTRY_USER }}
-      UE_REGISTRY_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
-      EPIC_GHCR_USER: ${{ secrets.EPIC_GHCR_USER }}
-      EPIC_GHCR_TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
+  plan:
+    needs: prepare
+    if: ${{ !cancelled() && (needs.prepare.result == 'skipped' || needs.prepare.outputs.run_ci == 'true') }}
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.merge.outputs.base_sha }}
+      head_sha: ${{ steps.merge.outputs.head_sha }}
+      config: ${{ steps.cfg.outputs.config }}
+      engine_version: ${{ steps.resolve.outputs.engine_version }}
+      linux_image: ${{ steps.resolve.outputs.linux_image }}
+      windows_image: ${{ steps.resolve.outputs.windows_image }}
+      run_linux: ${{ steps.resolve.outputs.run_linux }}
+      run_win64: ${{ steps.resolve.outputs.run_win64 }}
+      runner_linux: ${{ fromJSON(steps.cfg.outputs.config).runner_linux }}
+      runner_windows: ${{ fromJSON(steps.cfg.outputs.config).runner_windows }}
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha || github.event.repository.default_branch || 'main' }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: base + head 병합 검증
+        id: merge
+        env:
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          base_sha="$(git -C app rev-parse HEAD)"
+          head_sha="$(git -C app rev-parse --verify "${HEAD_SHA}^{commit}")"
+          if [ "$head_sha" != "$base_sha" ]; then
+            git -C app -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-ff "$head_sha"
+          fi
+          {
+            echo "base_sha=${base_sha}"
+            echo "head_sha=${head_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: ue.toml 검증
+        id: cfg
+        run: python3 .ue-workflows/scripts/ue_config.py --repo app --github-output "$GITHUB_OUTPUT"
+
+      - name: 엔진 버전 및 타겟 해석
+        id: resolve
+        env:
+          CONFIG_JSON: ${{ steps.cfg.outputs.config }}
+          REGISTRY: ${{ inputs.registry }}
+          RUN_WIN_IN: ${{ inputs.run_windows_test }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, pathlib, re, sys
+
+          cfg = json.loads(os.environ["CONFIG_JSON"])
+          uproj = pathlib.Path("app") / cfg["uproject"]
+          data = json.loads(uproj.read_text(encoding="utf-8"))
+          assoc = str(data.get("EngineAssociation", "")).strip()
+          if not re.fullmatch(r"\d+\.\d+(\.\d+)?", assoc):
+              sys.stderr.write(f"지원하지 않는 EngineAssociation: {assoc!r}\n")
+              sys.exit(1)
+
+          reg = os.environ["REGISTRY"].strip()
+          lin_img = f"{reg}:{cfg['linux_variant']}-linux-{assoc}"
+          win_img = f"{reg}:{cfg['windows_variant']}-windows-{assoc}"
+          ci_targets = list(cfg["ci_targets"])
+          run_linux = "Linux" in ci_targets
+          run_win64 = ("Win64" in ci_targets) or (os.environ["RUN_WIN_IN"] == "true")
+
+          print(f"engine_version={assoc}")
+          print(f"linux_image={lin_img}")
+          print(f"windows_image={win_img}")
+          print(f"run_linux={'true' if run_linux else 'false'}")
+          print(f"run_win64={'true' if run_win64 else 'false'}")
+          PY
+
+  # workflow_check: allow skipped-propagation
+  test-linux:
+    needs: plan
+    if: ${{ needs.plan.outputs.run_linux == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 120
+    permissions:
+      contents: read # 소스 체크아웃 및 테스트 실행만 수행
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.head_sha }}
+          path: app
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Linux UE 이미지 준비 (로컬 캐시 우선)
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "로컬 캐시 이미지 사용: $IMAGE"
+            exit 0
+          fi
+          REG_HOST="${REGISTRY%%/*}"
+          docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          docker pull "$IMAGE"
+
+      - name: Linux 컴파일 및 NullRHI 자동화 테스트 (PR 캐시 격리)
+        env:
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+        run: |
+          set -euo pipefail
+          eval "$(python3 - <<'PY'
+          import json, os, shlex
+          c = json.loads(os.environ["CONFIG_JSON"])
+          print(f"UPROJECT_REL={shlex.quote(c['uproject'])}")
+          print(f"PROJ_DIR={shlex.quote(str(os.path.dirname(c['uproject'])) or '.')}")
+          print(f"TEST_FILTER={shlex.quote(c['test_filter'])}")
+          print(f"MAX_PARALLEL={shlex.quote(str(c['max_parallel_actions']))}")
+          print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
+          print(f"USE_UBT={shlex.quote('true' if c['cache_ubt'] else 'false')}")
+          PY
+          )"
+
+          WORK="${GITHUB_WORKSPACE}/app"
+          mkdir -p "${WORK}/.ue-ci-home" "${WORK}/.ue-local-ddc" "${WORK}/TestResults"
+          cat > "${WORK}/.ue-ci-home/BuildConfiguration.xml" <<EOF
+          <?xml version="1.0" encoding="utf-8" ?>
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+            <ParallelExecutor>
+              <MaxProcessorCount>${MAX_PARALLEL}</MaxProcessorCount>
+              <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
+            </ParallelExecutor>
+          </Configuration>
+          EOF
+
+          UBT_CACHE="/ue-ddc/ubt/${REPO_NAME}/${ENGINE_VER}/linux-editor"
+          if [ "$USE_UBT" = "true" ] && [ "$CLEAN_CACHE" != "true" ] && [ -d "$UBT_CACHE" ]; then
+            echo "UBT 증분 캐시 읽기 복사: ${UBT_CACHE}"
+            for sub in Intermediate/Build Binaries; do
+              if [ -d "${UBT_CACHE}/${sub}" ]; then
+                mkdir -p "${WORK}/${PROJ_DIR}/${sub}"
+                cp -a "${UBT_CACHE}/${sub}/." "${WORK}/${PROJ_DIR}/${sub}/"
+              fi
+            done
+          fi
+
+          DDC_ARGS=""
+          if [ "$USE_DDC" = "true" ] && [ -d /ue-ddc ]; then
+            mkdir -p /ue-ddc/ddc
+            DDC_ARGS="-v /ue-ddc/ddc:/ue-shared-ddc:ro -e UE_SharedDataCachePath=/ue-shared-ddc"
+          fi
+
+          chmod -R a+rwX "${WORK}"
+          # shellcheck disable=SC2086
+          docker run --rm \
+            -v "${WORK}:/workspace" \
+            -v "${WORK}/.ue-ci-home/BuildConfiguration.xml:/home/ue4/.config/Unreal Engine/UnrealBuildTool/BuildConfiguration.xml:ro" \
+            -e UE_LocalDataCachePath=/workspace/.ue-local-ddc \
+            ${DDC_ARGS} \
+            -w /workspace \
+            "$IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              /home/ue4/UnrealEngine/Engine/Build/BatchFiles/RunUAT.sh BuildCookRun \
+                -project="/workspace/'"$UPROJECT_REL"'" \
+                -platform=Linux \
+                -build -nop4 -compile -installed -buildmachine
+
+              /home/ue4/UnrealEngine/Engine/Binaries/Linux/UnrealEditor-Cmd \
+                "/workspace/'"$UPROJECT_REL"'" \
+                -ExecCmds="Automation RunTests '"$TEST_FILTER"'; Quit" \
+                -TestExit="Automation Test Queue Empty" \
+                -unattended -NullRHI -NoUI -nosplash -nopause -stdout \
+                -ReportExportPath=/workspace/TestResults
+            '
+
+      - name: 테스트 결과 판정 및 JUnit XML 변환
+        if: always()
+        run: python3 .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml
+
+      - name: 테스트 리포트 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unreal-Test-Report-Linux
+          path: app/TestResults/
+          if-no-files-found: ignore
+
+  # workflow_check: allow skipped-propagation
+  test-win64:
+    needs: plan
+    if: ${{ needs.plan.outputs.run_win64 == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner_windows }}
+    timeout-minutes: 150
+    permissions:
+      contents: read # 소스 체크아웃 및 테스트 실행만 수행
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.head_sha }}
+          path: app
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Win64 에디터 빌드 및 NullRHI 자동화 테스트 (PR 캐시 격리)
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          REGISTRY: ${{ inputs.registry }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = $env:CONFIG_JSON | ConvertFrom-Json
+          docker image inspect $env:IMAGE *> $null
+          if ($LASTEXITCODE -ne 0) {
+            $regHost = $env:REGISTRY.Split('/')[0]
+            $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            docker pull $env:IMAGE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $work = Join-Path $env:GITHUB_WORKSPACE "app"
+          $projDir = Split-Path -Path ($cfg.uproject.Replace('/', '\')) -Parent
+          $projRoot = if ($projDir) { Join-Path $work $projDir } else { $work }
+          $localDdc = Join-Path $work ".ue-local-ddc"
+          $resultsDir = Join-Path $work "TestResults"
+          New-Item -ItemType Directory -Force -Path $localDdc, $resultsDir | Out-Null
+
+          $cacheRoot = $cfg.windows_cache_root
+          $ubtCache = Join-Path $cacheRoot "ubt\$env:REPO_NAME\$env:ENGINE_VER\win64-editor"
+          if ($cfg.cache_ubt -and $env:CLEAN_CACHE -ne "true" -and (Test-Path $ubtCache)) {
+            Write-Host "UBT 증분 캐시 읽기 복사: $ubtCache"
+            foreach ($sub in @("Intermediate\Build", "Binaries")) {
+              $src = Join-Path $ubtCache $sub
+              $dst = Join-Path $projRoot $sub
+              if (Test-Path $src) {
+                New-Item -ItemType Directory -Force -Path $dst | Out-Null
+                robocopy $src $dst /E /R:1 /W:1 /NP /NFL /NDL | Out-Null
+                if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+              }
+            }
+          }
+
+          $ddcMount = @()
+          $ddcEnv = @("-e", "UE-LocalDataCachePath=C:\workspace\.ue-local-ddc")
+          $sharedDdc = Join-Path $cacheRoot "ddc"
+          if ($cfg.cache_ddc) {
+            New-Item -ItemType Directory -Force -Path $sharedDdc | Out-Null
+            $ddcMount = @("-v", "${sharedDdc}:C:\ue-shared-ddc:ro")
+            $ddcEnv += @("-e", "UE-SharedDataCachePath=C:\ue-shared-ddc")
+          }
+
+          $uprojectWin = $cfg.uproject.Replace('/', '\')
+          $editorTarget = "$($cfg.project_name)Editor"
+          $testFilter = $cfg.test_filter
+          $dockerArgs = @("run", "--rm", "-v", "${work}:C:\workspace") + $ddcMount + $ddcEnv + @(
+            "-w", "C:\workspace",
+            $env:IMAGE,
+            "powershell", "-NoProfile", "-Command",
+            "& 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
+          )
+          & docker @dockerArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 테스트 결과 판정 및 JUnit XML 변환
+        if: always()
+        shell: pwsh
+        run: python .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml
+
+      - name: 테스트 리포트 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unreal-Test-Report-Win64
+          path: app/TestResults/
+          if-no-files-found: ignore
+
+  merge:
+    needs: [prepare, plan, test-linux, test-win64]
+    if: >-
+      ${{ always()
+      && inputs.pr_number != ''
+      && (needs.prepare.result != 'success'
+          || (needs.prepare.outputs.run_ci == 'true'
+              && (needs.plan.result != 'success'
+                  || needs.test-linux.result == 'failure'
+                  || needs.test-win64.result == 'failure'
+                  || needs.test-linux.result == 'cancelled'
+                  || needs.test-win64.result == 'cancelled'
+                  || needs.prepare.outputs.auto_merge == 'true'))) }}
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 5
+    concurrency:
+      group: merge-main
+      cancel-in-progress: false
+    permissions:
+      contents: write # App 토큰 미설정 시 fallback 병합
+      pull-requests: write # PR 조회 및 병합
+      issues: write # 충돌·재검사 안내 댓글
+      statuses: write # merge-queue 커밋 상태
+      actions: write # main 변경 시 재검사 workflow_dispatch
+    steps:
+      - name: 병합용 App 시크릿 존재 여부 확인
+        id: has-app
+        env:
+          HAS_ID: ${{ secrets.DIST_APP_ID != '' }}
+          HAS_KEY: ${{ secrets.DIST_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_ID" = "true" ] && [ "$HAS_KEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 병합용 App 토큰 발급 (시크릿 있을 때만)
+        id: app-token
+        if: >-
+          ${{ steps.has-app.outputs.enabled == 'true'
+          && needs.prepare.result == 'success'
+          && needs.plan.result == 'success'
+          && (needs.test-linux.result == 'success' || needs.test-linux.result == 'skipped')
+          && (needs.test-win64.result == 'success' || needs.test-win64.result == 'skipped') }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.DIST_APP_ID }}
+          private-key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: 결과 판정
+        id: gate
+        env:
+          PREP_RES: ${{ needs.prepare.result }}
+          PLAN_RES: ${{ needs.plan.result }}
+          LIN_RES: ${{ needs.test-linux.result }}
+          WIN_RES: ${{ needs.test-win64.result }}
+          RUN_CI: ${{ needs.prepare.outputs.run_ci }}
+        run: |
+          set -euo pipefail
+          if [ "$PREP_RES" != "success" ]; then
+            res="$PREP_RES"
+          elif [ "$RUN_CI" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$PLAN_RES" != "success" ]; then
+            res="$PLAN_RES"
+          elif [ "$LIN_RES" = "failure" ] || [ "$WIN_RES" = "failure" ]; then
+            res="failure"
+          elif [ "$LIN_RES" = "cancelled" ] || [ "$WIN_RES" = "cancelled" ]; then
+            res="cancelled"
+          else
+            res="success"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "result=$res" >> "$GITHUB_OUTPUT"
+
+      - name: 결과 기록 및 squash 병합
+        if: ${{ steps.gate.outputs.skip != 'true' }}
+        uses: E4-Actions/workflows/actions/pr-merge@v2
+        with:
+          token: ${{ github.token }}
+          merge_token: ${{ steps.app-token.outputs.token }}
+          require_merge_token: 'false'
+          pr_number: ${{ needs.prepare.outputs.pr_number || inputs.pr_number }}
+          head_sha: ${{ needs.plan.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          base_sha: ${{ needs.plan.outputs.base_sha || needs.prepare.outputs.base_sha }}
+          gate_result: ${{ steps.gate.outputs.result }}
+          attempt: ${{ inputs.attempt }}
+          dispatch_workflow: ${{ inputs.dispatch_workflow }}
+          base_branch: ${{ github.event.repository.default_branch || 'main' }}

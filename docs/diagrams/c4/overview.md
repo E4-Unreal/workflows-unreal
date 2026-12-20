@@ -1,0 +1,43 @@
+# 언리얼 CI/CD 컨테이너 구성도 (C4)
+
+```mermaid
+---
+title: 언리얼 CI/CD 컨테이너 구성도 (C4)
+---
+flowchart TB
+  dev["<b>개발자</b><br/>[Person]"]
+  subgraph callers["호출 저장소 [Software System]"]
+    cfg["<b>ue.toml</b><br/>[Container: TOML]<br/>프로젝트·캐시 설정"]
+    entry["<b>호출 워크플로</b><br/>[Container: YAML]<br/>pr·release·prune"]
+  end
+  subgraph shared["workflows-unreal [Software System]"]
+    ci["<b>ue-ci.yml</b><br/>[Container: Actions]<br/>PR 검사·자동 병합"]
+    rel["<b>ue-release.yml</b><br/>[Container: Actions]<br/>테스트·캐시·릴리스"]
+    prune["<b>ue-prune-dev.yml</b><br/>[Container: Actions]<br/>개발판 수동 정리"]
+    scripts["<b>보조 스크립트</b><br/>[Container: Python]<br/>설정·계획·리포트·S3"]
+  end
+  cache[("<b>러너 로컬 캐시</b><br/>[Container: Disk]<br/>DDC·UBT·Docker")]
+  e4act["<b>E4-Actions</b><br/>[External System]<br/>version·pr-ops"]
+  reg[("<b>내부 레지스트리</b><br/>[External System]<br/>UE 이미지")]
+  minio[("<b>NAS MinIO</b><br/>[External System]<br/>대용량 아티팩트 S3")]
+  ghrel["<b>GitHub Releases</b><br/>[External System]<br/>링크·SHA256·태그"]
+
+  dev -->|PR·수동 실행| entry
+  entry -->|설정 읽기| cfg
+  entry -->|"호출 [workflow_call]"| ci
+  entry -->|"호출 [workflow_call]"| rel
+  entry -.->|"수동 호출 [dispatch]"| prune
+  ci -->|실행| scripts
+  rel -->|실행| scripts
+  prune -->|실행| scripts
+  ci -->|"마운트 [DDC·UBT]"| cache
+  rel -->|"마운트 [DDC·UBT]"| cache
+  ci -->|"액션 [uses @v2]"| e4act
+  rel -->|"판 계산 [uses @v1]"| e4act
+  ci -->|"pull [Docker]"| reg
+  rel -->|"pull [Docker]"| reg
+  rel -->|"멀티파트 [S3]"| minio
+  prune -->|"객체 삭제 [S3]"| minio
+  rel -->|"생성·정리 [API]"| ghrel
+  prune -->|"삭제 [API]"| ghrel
+```

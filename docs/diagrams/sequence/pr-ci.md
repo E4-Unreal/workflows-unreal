@@ -1,0 +1,28 @@
+# PR 검사 및 자동 병합 흐름
+
+```mermaid
+---
+title: PR 검사 및 자동 병합 흐름
+---
+sequenceDiagram
+  participant Dev as 개발자
+  participant PR as pr.yml
+  participant Prep as pr-prepare
+  participant Plan as plan
+  participant Test as test-linux / win64
+  participant Merge as pr-merge
+
+  Dev->>PR: PR 생성·수정
+  PR->>Prep: 제목·Draft 검증
+  Prep-->>PR: base_sha, head_sha
+  PR->>Plan: 병합·ue.toml 검증
+  Plan-->>PR: 설정·이미지 태그
+  PR->>Test: DDC·UBT(읽기) 컴파일·NullRHI 테스트
+  Test-->>PR: JUnit 리포트
+  PR->>Merge: App 토큰 squash 병합
+  alt main 먼저 이동
+    Merge-->>PR: dispatch 재검사
+  else 병합 성공
+    Merge-->>Dev: main 반영 완료
+  end
+```

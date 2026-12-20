@@ -1,16 +1,65 @@
-# PLUGIN_NAME
+# E4-Unreal/workflows-unreal
 
-## 설치 방법
+UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니다. 호출 저장소는 짧은 호출 파일(`pr.yml`, `release.yml`, `prune.yml`)과 `.github/config/ue.toml` 설정 파일만 둡니다.
 
-### 서브 모듈
+구조와 실행 흐름은 [docs/diagrams](docs/diagrams/README.md)에 있습니다.
 
-1. 메인 프로젝트 `git` 저장소 열기
-2. 플러그인 `git` 저장소를 메인 프로젝트 `git` 저장소에 서브 모듈로서 추가
-    - git 저장소의 `하위 폴더`에 언리얼 프로젝트가 생성된 경우 `지역 상대 경로`: `언리얼_프로젝트_폴더_이름/Plugins/PLUGIN_NAME`
-    - git 저장소의 `루트 폴더`에 언리얼 프로젝트가 생성된 경우 `지역 상대 경로`: `Plugins/PLUGIN_NAME`
+## 구성
 
-### zip 파일
+| 경로 | 역할 |
+|---|---|
+| `.github/workflows/ue-ci.yml` | PR 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64`) 및 squash 병합 |
+| `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·수동 정식판 승격(`s3.copy()`)·태그 push 전체 빌드·MinIO 업로드 |
+| `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 |
+| `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
+| `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
+| `scripts/ue_config.py` | `.github/config/ue.toml` 파싱 및 스키마 검증 |
+| `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드 결정 |
+| `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정 및 JUnit XML 변환 |
+| `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·승격·개발판 정리 |
+| `scripts/ue_create_tag.sh` | 정식 Release 직전 주석 태그 `vX.Y.Z` 생성 |
 
-1. `zip` 파일 다운로드
-2. 압축 해제 후 루트 폴더 이름을 `PLUGIN_NAME`으로 수정
-3. 언리얼 프로젝트 `Plugins` 폴더로 `PLUGIN_NAME` 붙여넣기
+## `.github/config/ue.toml` 예시
+
+```toml
+uproject = "MyGame/MyGame.uproject"
+test_filter = "MyGame."
+
+[ci]
+targets = ["Linux"]
+
+[release]
+targets = ["Win64", "Linux"]
+configuration = "Shipping"
+keep_dev = 5
+artifacts_bucket = "unreal"
+
+[engine]
+linux_variant = "dev-slim"
+windows_variant = "dev-minimal"
+max_parallel_actions = 4
+
+[cache]
+enabled = true
+ddc = true
+ubt = true
+windows_cache_root = "D:\\ue-cache"
+
+[runners]
+light = "arc-linux-low"
+linux = "arc-linux-xlarge"
+windows = "vm-windows-xlarge"
+```
+
+## 캐시 및 아티팩트 정책
+
+- **대용량 아티팩트**: 패키징 결과물(`.zip`·`.tar.gz`)은 사설 S3(MinIO) 저장소에 멀티파트로 업로드하고, GitHub Release 본문에 다운로드 링크와 `SHA256SUMS` 파일을 첨부합니다.
+- **정식판 승격**: `main`에서 `release.yml`을 `dry_run=false`로 수동 실행하면 같은 커밋 개발판을 `s3.copy()` 멀티파트 복사로 승격해 재빌드를 생략합니다.
+- **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
+- **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 공유 DDC 읽기 전용과 워크스페이스 로컬 쓰기 DDC로 분리하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
+
+## 필수 변수·시크릿 (호출 저장소)
+
+- Variables: `UE_REGISTRY`, `ARTIFACTS_ENDPOINT`
+- Secrets: `UE_REGISTRY_USER`, `UE_REGISTRY_TOKEN`, `ARTIFACTS_ACCESS_KEY`, `ARTIFACTS_SECRET_KEY`
+- 선택 Secrets: `EPIC_GHCR_USER`, `EPIC_GHCR_TOKEN`, `DIST_APP_ID`, `DIST_APP_PRIVATE_KEY` (PR 자동 병합 후 `release.yml` 자동 실행용 GitHub App)

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""호출 저장소 .github/config/ue.toml 파싱 및 스키마 검증 CLI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+ALLOWED_TARGETS = ("Linux", "Win64")
+ALLOWED_CONFIGS = ("Shipping", "Development")
+
+TOP_KEYS = {"uproject", "test_filter", "ci", "release", "engine", "cache", "runners"}
+SECTION_KEYS: dict[str, set[str]] = {
+    "ci": {"targets"},
+    "release": {"targets", "configuration", "keep_dev", "artifacts_bucket"},
+    "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
+    "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
+    "runners": {"light", "linux", "windows"},
+}
+
+
+class ConfigError(ValueError):
+    """ue.toml 스키마 또는 값 오류."""
+
+
+def _utf8_streams() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+
+def _check_unknown_keys(mapping: dict[str, Any], allowed: set[str], scope: str) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ConfigError(f"{scope} 검증 실패: 허용되지 않은 키 {', '.join(unknown)}")
+
+
+def _require_str(value: Any, field: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{field} 검증 실패: 문자열 필요")
+    cleaned = value.strip()
+    if not allow_empty and not cleaned:
+        raise ConfigError(f"{field} 검증 실패: 빈 문자열 불가")
+    return cleaned
+
+
+def _require_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{field} 검증 실패: 불리언 필요")
+    return value
+
+
+def _require_pos_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ConfigError(f"{field} 검증 실패: 양의 정수 필요")
+    return value
+
+
+def _require_targets(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{field} 검증 실패: 비어 있지 않은 배열 필요")
+    seen: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or item not in ALLOWED_TARGETS:
+            raise ConfigError(
+                f"{field} 검증 실패: 허용되지 않은 타겟 {item!r} (허용: {', '.join(ALLOWED_TARGETS)})"
+            )
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:
+    val = raw.get(name, {})
+    if not isinstance(val, dict):
+        raise ConfigError(f"[{name}] 검증 실패: 테이블 형식 필요")
+    _check_unknown_keys(val, SECTION_KEYS[name], f"[{name}]")
+    return val
+
+
+def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    """원시 TOML 딕셔너리 검증 및 기본값 채움."""
+    _check_unknown_keys(raw, TOP_KEYS, "ue.toml 최상위")
+
+    if "uproject" not in raw:
+        raise ConfigError("uproject 검증 실패: 필수 항목 누락")
+    uproject = _require_str(raw["uproject"], "uproject").replace("\\", "/")
+    if not uproject.endswith(".uproject"):
+        raise ConfigError(f"uproject 검증 실패: .uproject 확장자 필요 ({uproject})")
+    if repo_root is not None:
+        uproj_file = repo_root / uproject
+        if not uproj_file.is_file():
+            raise ConfigError(f"uproject 조회 실패: 파일 없음 ({uproject})")
+
+    project_name = Path(uproject).stem
+    test_filter = _require_str(raw.get("test_filter", f"{project_name}."), "test_filter")
+
+    ci = _section(raw, "ci")
+    release = _section(raw, "release")
+    engine = _section(raw, "engine")
+    cache = _section(raw, "cache")
+    runners = _section(raw, "runners")
+
+    ci_targets = _require_targets(ci.get("targets", ["Linux"]), "ci.targets")
+    rel_targets = _require_targets(release.get("targets", ["Win64", "Linux"]), "release.targets")
+    configuration = _require_str(release.get("configuration", "Shipping"), "release.configuration")
+    if configuration not in ALLOWED_CONFIGS:
+        raise ConfigError(
+            f"release.configuration 검증 실패: {configuration!r} (허용: {', '.join(ALLOWED_CONFIGS)})"
+        )
+    keep_dev = _require_pos_int(release.get("keep_dev", 5), "release.keep_dev")
+    artifacts_bucket = _require_str(
+        release.get("artifacts_bucket", "unreal"), "release.artifacts_bucket"
+    )
+
+    linux_variant = _require_str(engine.get("linux_variant", "dev-slim"), "engine.linux_variant")
+    windows_variant = _require_str(
+        engine.get("windows_variant", "dev-minimal"), "engine.windows_variant"
+    )
+    max_parallel_actions = _require_pos_int(
+        engine.get("max_parallel_actions", 4), "engine.max_parallel_actions"
+    )
+
+    cache_enabled = _require_bool(cache.get("enabled", True), "cache.enabled")
+    cache_ddc = _require_bool(cache.get("ddc", True), "cache.ddc")
+    cache_ubt = _require_bool(cache.get("ubt", True), "cache.ubt")
+    windows_cache_root = _require_str(
+        cache.get("windows_cache_root", r"D:\ue-cache"), "cache.windows_cache_root"
+    )
+
+    runner_light = _require_str(runners.get("light", "arc-linux-low"), "runners.light")
+    runner_linux = _require_str(runners.get("linux", "arc-linux-xlarge"), "runners.linux")
+    runner_windows = _require_str(runners.get("windows", "vm-windows-xlarge"), "runners.windows")
+
+    return {
+        "uproject": uproject,
+        "project_name": project_name,
+        "test_filter": test_filter,
+        "ci_targets": ci_targets,
+        "release_targets": rel_targets,
+        "configuration": configuration,
+        "keep_dev": keep_dev,
+        "artifacts_bucket": artifacts_bucket,
+        "linux_variant": linux_variant,
+        "windows_variant": windows_variant,
+        "max_parallel_actions": max_parallel_actions,
+        "cache_enabled": cache_enabled,
+        "cache_ddc": cache_ddc and cache_enabled,
+        "cache_ubt": cache_ubt and cache_enabled,
+        "windows_cache_root": windows_cache_root,
+        "runner_light": runner_light,
+        "runner_linux": runner_linux,
+        "runner_windows": runner_windows,
+    }
+
+
+def load_config(repo_root: Path, config_rel: str = ".github/config/ue.toml") -> dict[str, Any]:
+    """저장소 내 ue.toml 파일 로드 및 검증."""
+    cfg_path = repo_root / config_rel
+    if not cfg_path.is_file():
+        raise ConfigError(f"설정 파일 조회 실패: {config_rel} 없음")
+    try:
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"설정 파일 파싱 실패: {exc}") from exc
+    return parse_config(raw, repo_root=repo_root)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 인자 파서 생성."""
+    parser = argparse.ArgumentParser(
+        description="호출 저장소 .github/config/ue.toml 검증 및 JSON 출력 CLI",
+        epilog="예: python3 scripts/ue_config.py --repo . --github-output $GITHUB_OUTPUT (종료 코드: 0 성공, 1 검증 실패, 2 사용법 오류)",
+    )
+    parser.add_argument("--repo", type=Path, default=Path("."), help="대상 저장소 루트 경로")
+    parser.add_argument(
+        "--config",
+        default=".github/config/ue.toml",
+        help="저장소 기준 설정 파일 상대 경로",
+    )
+    parser.add_argument(
+        "--github-output",
+        type=Path,
+        default=None,
+        help="GITHUB_OUTPUT 파일 경로 (지정 시 config=<json> 기록)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 진입점."""
+    _utf8_streams()
+    args = build_parser().parse_args(argv)
+    try:
+        cfg = load_config(args.repo, args.config)
+    except ConfigError as exc:
+        print(f"::error title=ue_config::{exc}", file=sys.stderr)
+        return 1
+
+    payload = json.dumps(cfg, ensure_ascii=False, separators=(",", ":"))
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as fh:
+            fh.write(f"config={payload}\n")
+    print(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

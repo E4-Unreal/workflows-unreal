@@ -78,6 +78,12 @@ jobs:
       runner_linux: ${{ fromJSON(steps.cfg.outputs.config).runner_linux }}
       runner_windows: ${{ fromJSON(steps.cfg.outputs.config).runner_windows }}
     steps:
+      - name: 대상 저장소 전체 이력 체크아웃
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: 공용 스크립트 체크아웃
         uses: actions/checkout@v4
         with:
@@ -86,16 +92,9 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
-      - name: 대상 저장소 전체 이력 체크아웃
-        uses: actions/checkout@v4
-        with:
-          path: app
-          fetch-depth: 0
-          persist-credentials: false
-
       - name: ue.toml 검증
         id: cfg
-        run: python3 .ue-workflows/scripts/ue_config.py --repo app --github-output "$GITHUB_OUTPUT"
+        run: python3 .ue-workflows/scripts/ue_config.py --repo . --github-output "$GITHUB_OUTPUT"
 
       - name: 판 계산 (E4-Actions/version)
         id: ver
@@ -115,7 +114,7 @@ jobs:
           NEXT: ${{ steps.ver.outputs.next }}
           LABEL: ${{ steps.ver.outputs.label }}
           IS_RELEASE: ${{ steps.ver.outputs.is_release }}
-        run: python3 .ue-workflows/scripts/ue_release_plan.py --repo app --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+        run: python3 .ue-workflows/scripts/ue_release_plan.py --repo . --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 엔진 버전 및 타겟 해석
         id: resolve
@@ -128,7 +127,7 @@ jobs:
           import json, os, pathlib, re, sys
 
           cfg = json.loads(os.environ["CONFIG_JSON"])
-          uproj = pathlib.Path("app") / cfg["uproject"]
+          uproj = pathlib.Path(cfg["uproject"])
           data = json.loads(uproj.read_text(encoding="utf-8"))
           assoc = str(data.get("EngineAssociation", "")).strip()
           if not re.fullmatch(r"\d+\.\d+(\.\d+)?", assoc):

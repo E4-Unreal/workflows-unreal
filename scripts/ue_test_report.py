@@ -54,8 +54,15 @@ def convert_report(index_path: Path, junit_path: Path) -> dict[str, Any]:
                 for entry in entries
             ]
             fail_el = ET.SubElement(tc, "failure", message=f"state={state}")
-            fail_el.text = "\n".join(msg for msg in msgs if msg)
-            failed.append({"name": name, "state": state})
+            joined_msgs = "\n".join(msg for msg in msgs if msg)
+            fail_el.text = joined_msgs
+            failed.append(
+                {
+                    "name": name,
+                    "state": state,
+                    "message": joined_msgs.splitlines()[0] if joined_msgs else "",
+                }
+            )
 
     suite.set("failures", str(len(failed)))
     junit_path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,11 +79,38 @@ def convert_report(index_path: Path, junit_path: Path) -> dict[str, Any]:
     }
 
 
+def format_summary(summary: dict[str, Any], platform: str = "") -> str:
+    """GitHub Step Summary용 마크다운 요약 표 생성."""
+    title = f"### UE 자동화 테스트 결과 ({platform})" if platform else "### UE 자동화 테스트 결과"
+    total = int(summary["total"])
+    failed_count = int(summary["failed"])
+    passed_count = max(0, total - failed_count)
+    lines = [
+        title,
+        "",
+        "| 항목 | 값 |",
+        "|---|---|",
+        f"| 총 테스트 | {total} |",
+        f"| 성공 | {passed_count} |",
+        f"| 실패 | {failed_count} |",
+    ]
+    failures: list[dict[str, str]] = list(summary.get("failures") or [])
+    if failures:
+        lines.extend(["", "#### 실패 목록", ""])
+        for item in failures[:20]:
+            msg = str(item.get("message", "")).replace("`", "'").strip()
+            suffix = f" — `{msg[:200]}`" if msg else ""
+            lines.append(f"- `{item['name']}` ({item['state']}){suffix}")
+        if len(failures) > 20:
+            lines.append(f"- ... 외 {len(failures) - 20}건")
+    return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """CLI 인자 파서 생성."""
     parser = argparse.ArgumentParser(
         description="UE Automation Test 리포트 판정 및 JUnit XML 변환 CLI",
-        epilog="예: python3 scripts/ue_test_report.py --index TestResults/index.json --junit TestResults/junit.xml",
+        epilog="예: python3 scripts/ue_test_report.py --index TestResults/index.json --junit TestResults/junit.xml --summary $GITHUB_STEP_SUMMARY",
     )
     parser.add_argument(
         "--index",
@@ -90,6 +124,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("TestResults/junit.xml"),
         help="출력 JUnit XML 경로",
     )
+    parser.add_argument(
+        "--summary",
+        type=Path,
+        default=None,
+        help="GitHub Step Summary 마크다운 파일 경로 (선택)",
+    )
+    parser.add_argument(
+        "--platform",
+        default="",
+        help="요약 제목에 표시할 플랫폼 이름 (예: Linux, Win64)",
+    )
     return parser
 
 
@@ -101,7 +146,19 @@ def main(argv: list[str] | None = None) -> int:
         summary = convert_report(args.index, args.junit)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"::error title=ue_test_report::{exc}", file=sys.stderr)
+        if args.summary is not None:
+            title = (
+                f"### UE 자동화 테스트 결과 ({args.platform})"
+                if args.platform
+                else "### UE 자동화 테스트 결과"
+            )
+            with args.summary.open("a", encoding="utf-8") as fh:
+                fh.write(f"{title}\n\n- 오류: `{exc}`\n")
         return 1
+
+    if args.summary is not None:
+        with args.summary.open("a", encoding="utf-8") as fh:
+            fh.write(format_summary(summary, args.platform))
 
     print(json.dumps(summary, ensure_ascii=False))
     if not summary["ok"]:

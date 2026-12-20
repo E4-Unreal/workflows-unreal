@@ -2,7 +2,7 @@
 
 ## 목적
 
-UE 5.x 컨테이너 이미지 기반으로 언리얼 C++ 프로젝트의 PR 검사·자동 병합·자동화 테스트·패키징·사설 S3(MinIO) 업로드 및 정식판 승격을 제공하는 재사용 워크플로(`E4-Unreal/workflows-unreal`)의 구조와 실행 흐름이다.
+UE 5.x 컨테이너 이미지 기반으로 언리얼 C++ 프로젝트의 PR 병합 검사·자동 병합·자동화 테스트·패키징·사설 S3(MinIO) 업로드 및 릴리스를 제공하는 재사용 워크플로(`E4-Unreal/workflows-unreal`)의 구조와 실행 흐름이다.
 
 ## 구조도
 
@@ -13,4 +13,4 @@ UE 5.x 컨테이너 이미지 기반으로 언리얼 C++ 프로젝트의 PR 검�
 ### sequence/
 
 - [sequence/pr-ci.md](sequence/pr-ci.md): PR 검사 및 자동 병합 흐름
-- [sequence/release-cd.md](sequence/release-cd.md): 개발판·정식판 릴리스 및 승격 흐름
+- [sequence/release-cd.md](sequence/release-cd.md): 개발판·정식판 버전 주입 및 릴리스 흐름

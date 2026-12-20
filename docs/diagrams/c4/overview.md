@@ -7,14 +7,15 @@ title: 언리얼 CI/CD 컨테이너 구성도 (C4)
 flowchart TB
   dev["<b>개발자</b><br/>[Person]"]
   subgraph callers["호출 저장소 [Software System]"]
-    cfg["<b>ue.toml</b><br/>[Container: TOML]<br/>프로젝트·캐시 설정"]
+    cfg["<b>ue.toml</b><br/>[Container: TOML]<br/>프로젝트·캐시·테스트 설정"]
     entry["<b>호출 워크플로</b><br/>[Container: YAML]<br/>pr·release·prune"]
   end
   subgraph shared["workflows-unreal [Software System]"]
-    ci["<b>ue-ci.yml</b><br/>[Container: Actions]<br/>PR 검사·자동 병합"]
-    rel["<b>ue-release.yml</b><br/>[Container: Actions]<br/>테스트·캐시·릴리스"]
+    ci["<b>ue-ci.yml</b><br/>[Container: Actions]<br/>PR 병합·테스트·자동 병합"]
+    rel["<b>ue-release.yml</b><br/>[Container: Actions]<br/>테스트·패키징·릴리스"]
     prune["<b>ue-prune-dev.yml</b><br/>[Container: Actions]<br/>개발판 수동 정리"]
     scripts["<b>보조 스크립트</b><br/>[Container: Python]<br/>설정·계획·리포트·S3"]
+    init["<b>ue_init_repo.py</b><br/>[Container: Python CLI]<br/>새 프로젝트 초기 도입"]
   end
   cache[("<b>러너 로컬 캐시</b><br/>[Container: Disk]<br/>DDC·UBT·Docker")]
   e4act["<b>E4-Actions</b><br/>[External System]<br/>version·pr-ops"]
@@ -23,6 +24,9 @@ flowchart TB
   ghrel["<b>GitHub Releases</b><br/>[External System]<br/>링크·SHA256·태그"]
 
   dev -->|PR·수동 실행| entry
+  dev -.->|신규 도입 CLI| init
+  init -.->|템플릿 생성| cfg
+  init -.->|워크플로 생성| entry
   entry -->|설정 읽기| cfg
   entry -->|"호출 [workflow_call]"| ci
   entry -->|"호출 [workflow_call]"| rel
@@ -30,6 +34,7 @@ flowchart TB
   ci -->|실행| scripts
   rel -->|실행| scripts
   prune -->|실행| scripts
+  prune -->|설정 읽기| cfg
   ci -->|"마운트 [DDC·UBT]"| cache
   rel -->|"마운트 [DDC·UBT]"| cache
   ci -->|"액션 [uses @v2]"| e4act

@@ -47,9 +47,7 @@ on:
         required: true
       UE_REGISTRY_TOKEN:
         required: true
-      EPIC_GHCR_USER:
-        required: false
-      EPIC_GHCR_TOKEN:
+      SUBMODULES_TOKEN:
         required: false
       DIST_APP_ID:
         required: false
@@ -186,13 +184,28 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
-      - name: 대상 저장소 체크아웃
+      - name: 대상 저장소 체크아웃 (base)
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.plan.outputs.head_sha }}
+          ref: ${{ needs.plan.outputs.base_sha }}
           path: app
-          submodules: recursive
-          persist-credentials: false
+          fetch-depth: 0
+          lfs: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+          submodules: false
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+
+      - name: PR 병합·서브모듈 갱신 및 자격증명 제거
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$HEAD_SHA" != "$BASE_SHA" ]; then
+            git -C app -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-ff "$HEAD_SHA"
+          fi
+          git -C app submodule update --init --recursive
+          git -C app config --unset-all http.https://github.com/.extraheader || true
+          git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
 
       - name: Linux UE 이미지 준비 (로컬 캐시 우선)
         env:
@@ -225,6 +238,8 @@ jobs:
           print(f"UPROJECT_REL={shlex.quote(c['uproject'])}")
           print(f"PROJ_DIR={shlex.quote(str(os.path.dirname(c['uproject'])) or '.')}")
           print(f"TEST_FILTER={shlex.quote(c['test_filter'])}")
+          print(f"BUILD_CFG={shlex.quote(c['configuration'])}")
+          print(f"RUN_TESTS={shlex.quote('true' if c['ci_run_tests'] else 'false')}")
           print(f"MAX_PARALLEL={shlex.quote(str(c['max_parallel_actions']))}")
           print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
           print(f"USE_UBT={shlex.quote('true' if c['cache_ubt'] else 'false')}")
@@ -243,7 +258,7 @@ jobs:
           </Configuration>
           EOF
 
-          UBT_CACHE="/ue-ddc/ubt/${REPO_NAME}/${ENGINE_VER}/linux-editor"
+          UBT_CACHE="/ue-ddc/ubt/${REPO_NAME}/${ENGINE_VER}/linux-${BUILD_CFG}"
           if [ "$USE_UBT" = "true" ] && [ "$CLEAN_CACHE" != "true" ] && [ -d "$UBT_CACHE" ]; then
             echo "UBT 증분 캐시 읽기 복사: ${UBT_CACHE}"
             for sub in Intermediate/Build Binaries; do
@@ -276,20 +291,24 @@ jobs:
                 -platform=Linux \
                 -build -nop4 -compile -installed -buildmachine
 
-              /home/ue4/UnrealEngine/Engine/Binaries/Linux/UnrealEditor-Cmd \
-                "/workspace/'"$UPROJECT_REL"'" \
-                -ExecCmds="Automation RunTests '"$TEST_FILTER"'; Quit" \
-                -TestExit="Automation Test Queue Empty" \
-                -unattended -NullRHI -NoUI -nosplash -nopause -stdout \
-                -ReportExportPath=/workspace/TestResults
+              if [ "'"$RUN_TESTS"'" = "true" ]; then
+                /home/ue4/UnrealEngine/Engine/Binaries/Linux/UnrealEditor-Cmd \
+                  "/workspace/'"$UPROJECT_REL"'" \
+                  -ExecCmds="Automation RunTests '"$TEST_FILTER"'; Quit" \
+                  -TestExit="Automation Test Queue Empty" \
+                  -unattended -NullRHI -NoUI -nosplash -nopause -stdout \
+                  -ReportExportPath=/workspace/TestResults
+              else
+                echo "ci.run_tests=false: 자동화 테스트 건너뜀"
+              fi
             '
 
       - name: 테스트 결과 판정 및 JUnit XML 변환
-        if: always()
-        run: python3 .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
+        run: python3 .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml --summary "$GITHUB_STEP_SUMMARY" --platform Linux
 
       - name: 테스트 리포트 업로드
-        if: always()
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
         uses: actions/upload-artifact@v4
         with:
           name: Unreal-Test-Report-Linux
@@ -312,13 +331,32 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
-      - name: 대상 저장소 체크아웃
+      - name: 대상 저장소 체크아웃 (base)
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.plan.outputs.head_sha }}
+          ref: ${{ needs.plan.outputs.base_sha }}
           path: app
-          submodules: recursive
-          persist-credentials: false
+          fetch-depth: 0
+          lfs: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+          submodules: false
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+
+      - name: PR 병합·서브모듈 갱신 및 자격증명 제거
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:HEAD_SHA -ne $env:BASE_SHA) {
+            git -C app -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-ff $env:HEAD_SHA
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git -C app submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C app config --unset-all http.https://github.com/.extraheader 2>$null
+          git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
+          $global:LASTEXITCODE = 0
 
       - name: Win64 에디터 빌드 및 NullRHI 자동화 테스트 (PR 캐시 격리)
         shell: pwsh
@@ -348,10 +386,23 @@ jobs:
           $projRoot = if ($projDir) { Join-Path $work $projDir } else { $work }
           $localDdc = Join-Path $work ".ue-local-ddc"
           $resultsDir = Join-Path $work "TestResults"
-          New-Item -ItemType Directory -Force -Path $localDdc, $resultsDir | Out-Null
+          $bcDirHost = Join-Path $work ".ue-ci-home"
+          New-Item -ItemType Directory -Force -Path $localDdc, $resultsDir, $bcDirHost | Out-Null
 
+          $maxParallel = $cfg.max_parallel_actions
+          @"
+          <?xml version="1.0" encoding="utf-8" ?>
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+            <ParallelExecutor>
+              <MaxProcessorCount>$maxParallel</MaxProcessorCount>
+              <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
+            </ParallelExecutor>
+          </Configuration>
+          "@ | Set-Content -Path (Join-Path $bcDirHost "BuildConfiguration.xml") -Encoding utf8
+
+          $buildCfg = $cfg.configuration
           $cacheRoot = $cfg.windows_cache_root
-          $ubtCache = Join-Path $cacheRoot "ubt\$env:REPO_NAME\$env:ENGINE_VER\win64-editor"
+          $ubtCache = Join-Path $cacheRoot "ubt\$env:REPO_NAME\$env:ENGINE_VER\win64-$buildCfg"
           if ($cfg.cache_ubt -and $env:CLEAN_CACHE -ne "true" -and (Test-Path $ubtCache)) {
             Write-Host "UBT 증분 캐시 읽기 복사: $ubtCache"
             foreach ($sub in @("Intermediate\Build", "Binaries")) {
@@ -378,22 +429,28 @@ jobs:
           $uprojectWin = $cfg.uproject.Replace('/', '\')
           $editorTarget = "$($cfg.project_name)Editor"
           $testFilter = $cfg.test_filter
+          $runTestsCmd = if ($cfg.ci_run_tests) {
+            "`$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoSound -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
+          } else {
+            "Write-Host 'ci.run_tests=false: 자동화 테스트 건너뜀'; exit 0"
+          }
+          $copyBcCmd = "`$bcDir = Join-Path `$env:APPDATA 'Unreal Engine\UnrealBuildTool'; New-Item -ItemType Directory -Force -Path `$bcDir | Out-Null; Copy-Item 'C:\workspace\.ue-ci-home\BuildConfiguration.xml' (Join-Path `$bcDir 'BuildConfiguration.xml') -Force"
           $dockerArgs = @("run", "--rm", "-v", "${work}:C:\workspace") + $ddcMount + $ddcEnv + @(
             "-w", "C:\workspace",
             $env:IMAGE,
             "powershell", "-NoProfile", "-Command",
-            "& 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; `$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoSound -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
+            "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $runTestsCmd"
           )
           & docker @dockerArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 테스트 결과 판정 및 JUnit XML 변환
-        if: always()
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
         shell: pwsh
-        run: uv run --script .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml
+        run: uv run --script .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml --summary $env:GITHUB_STEP_SUMMARY --platform Win64
 
       - name: 테스트 리포트 업로드
-        if: always()
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
         uses: actions/upload-artifact@v4
         with:
           name: Unreal-Test-Report-Win64

@@ -17,8 +17,9 @@ sequenceDiagram
   Prep-->>PR: base_sha, head_sha
   PR->>Plan: 병합·ue.toml 검증
   Plan-->>PR: 설정·이미지 태그
-  PR->>Test: DDC·UBT(읽기) 컴파일·NullRHI 테스트
-  Test-->>PR: JUnit 리포트
+  PR->>Test: base+head 머지·LFS·서브모듈·UBT 캐시 복원
+  Test->>Test: 컴파일·(선택) NullRHI 테스트·Step Summary
+  Test-->>PR: JUnit 리포트·요약
   PR->>Merge: App 토큰 squash 병합
   alt main 먼저 이동
     Merge-->>PR: dispatch 재검사

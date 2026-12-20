@@ -18,11 +18,11 @@ sequenceDiagram
   else 개발판 또는 정식판
     Plan->>Inject: ProjectVersion 주입(LABEL)
     Inject-->>Build: DefaultGame.ini 갱신
-    Build->>Build: 캐시 복원·컴파일·테스트·패키징·캐시 갱신
+    Build->>Build: LFS·캐시 복원·컴파일·(선택) 테스트·패키징·캐시 갱신
     Build->>MinIO: 멀티파트 업로드
     Build-->>GH: 태그·Release(다운로드 링크)
     opt 개발판(dev)
-      GH->>MinIO: 5개 초과 객체 삭제
+      GH->>MinIO: keep_dev 초과 객체 삭제
       GH->>GH: 초과 Release·태그 삭제
     end
   end

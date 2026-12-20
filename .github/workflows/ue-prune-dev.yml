@@ -4,10 +4,10 @@ on:
   workflow_call:
     inputs:
       keep:
-        description: 유지할 최신 개발판 개수
+        description: 유지할 최신 개발판 개수 (비우면 ue.toml keep_dev, 없으면 5)
         required: false
         type: string
-        default: '5'
+        default: ''
       dry_run:
         description: true면 삭제하지 않고 대상 목록만 출력
         required: false
@@ -18,10 +18,10 @@ on:
         required: true
         type: string
       artifacts_bucket:
-        description: S3 버킷 이름
+        description: S3 버킷 이름 (비우면 ue.toml artifacts_bucket, 없으면 unreal)
         required: false
         type: string
-        default: unreal
+        default: ''
       workflows_ref:
         description: 보조 스크립트를 받을 E4-Unreal/workflows-unreal ref
         required: false
@@ -56,6 +56,14 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
+      - name: 대상 저장소 ue.toml 체크아웃
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/config/ue.toml
+          sparse-checkout-cone-mode: false
+          path: app
+          persist-credentials: false
+
       - name: gh CLI 준비
         run: |
           if ! command -v gh >/dev/null 2>&1; then
@@ -80,6 +88,18 @@ jobs:
             curl -LsSf https://astral.sh/uv/install.sh | sh
             export PATH="$HOME/.local/bin:$PATH"
           fi
+          if [ -f "app/.github/config/ue.toml" ]; then
+            CFG_JSON="$(python3 .ue-workflows/scripts/ue_config.py --repo app --no-check-uproject)"
+            if [ -z "$KEEP" ]; then
+              KEEP="$(CFG_JSON="$CFG_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CFG_JSON"])["keep_dev"])')"
+            fi
+            if [ -z "$BUCKET" ]; then
+              BUCKET="$(CFG_JSON="$CFG_JSON" python3 -c 'import json,os; print(json.loads(os.environ["CFG_JSON"])["artifacts_bucket"])')"
+            fi
+          fi
+          KEEP="${KEEP:-5}"
+          BUCKET="${BUCKET:-unreal}"
+          echo "정리 설정: keep=${KEEP}, bucket=${BUCKET}, dry_run=${DRY_RUN}"
           ARGS=(
             --repo "$REPO"
             --repo-name "$REPO_NAME"

@@ -13,10 +13,10 @@ from typing import Any
 ALLOWED_TARGETS = ("Linux", "Win64")
 ALLOWED_CONFIGS = ("Shipping", "Development")
 
-TOP_KEYS = {"uproject", "test_filter", "ci", "release", "engine", "cache", "runners"}
+TOP_KEYS = {"uproject", "test_filter", "lfs", "ci", "release", "engine", "cache", "runners"}
 SECTION_KEYS: dict[str, set[str]] = {
-    "ci": {"targets"},
-    "release": {"targets", "configuration", "keep_dev", "artifacts_bucket"},
+    "ci": {"targets", "run_tests"},
+    "release": {"targets", "configuration", "keep_dev", "artifacts_bucket", "run_tests"},
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
@@ -99,6 +99,7 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
 
     project_name = Path(uproject).stem
     test_filter = _require_str(raw.get("test_filter", f"{project_name}."), "test_filter")
+    lfs = _require_bool(raw.get("lfs", True), "lfs")
 
     ci = _section(raw, "ci")
     release = _section(raw, "release")
@@ -107,7 +108,9 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
     runners = _section(raw, "runners")
 
     ci_targets = _require_targets(ci.get("targets", ["Linux"]), "ci.targets")
+    ci_run_tests = _require_bool(ci.get("run_tests", True), "ci.run_tests")
     rel_targets = _require_targets(release.get("targets", ["Win64", "Linux"]), "release.targets")
+    release_run_tests = _require_bool(release.get("run_tests", True), "release.run_tests")
     configuration = _require_str(release.get("configuration", "Shipping"), "release.configuration")
     if configuration not in ALLOWED_CONFIGS:
         raise ConfigError(
@@ -141,8 +144,11 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "uproject": uproject,
         "project_name": project_name,
         "test_filter": test_filter,
+        "lfs": lfs,
         "ci_targets": ci_targets,
+        "ci_run_tests": ci_run_tests,
         "release_targets": rel_targets,
+        "release_run_tests": release_run_tests,
         "configuration": configuration,
         "keep_dev": keep_dev,
         "artifacts_bucket": artifacts_bucket,
@@ -159,7 +165,12 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
     }
 
 
-def load_config(repo_root: Path, config_rel: str = ".github/config/ue.toml") -> dict[str, Any]:
+def load_config(
+    repo_root: Path,
+    config_rel: str = ".github/config/ue.toml",
+    *,
+    check_uproject: bool = True,
+) -> dict[str, Any]:
     """저장소 내 ue.toml 파일 로드 및 검증."""
     cfg_path = repo_root / config_rel
     if not cfg_path.is_file():
@@ -168,7 +179,7 @@ def load_config(repo_root: Path, config_rel: str = ".github/config/ue.toml") -> 
         raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"설정 파일 파싱 실패: {exc}") from exc
-    return parse_config(raw, repo_root=repo_root)
+    return parse_config(raw, repo_root=repo_root if check_uproject else None)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -189,6 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="GITHUB_OUTPUT 파일 경로 (지정 시 config=<json> 기록)",
     )
+    parser.add_argument(
+        "--no-check-uproject",
+        action="store_true",
+        help=".uproject 파일 존재 여부 검사를 건너뜀 (sparse-checkout 등)",
+    )
     return parser
 
 
@@ -197,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_streams()
     args = build_parser().parse_args(argv)
     try:
-        cfg = load_config(args.repo, args.config)
+        cfg = load_config(args.repo, args.config, check_uproject=not args.no_check_uproject)
     except ConfigError as exc:
         print(f"::error title=ue_config::{exc}", file=sys.stderr)
         return 1

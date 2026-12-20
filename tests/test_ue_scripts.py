@@ -13,11 +13,12 @@ import pytest
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import ue_artifacts  # noqa: E402
-import ue_config  # noqa: E402
-import ue_inject_version  # noqa: E402
-import ue_release_plan  # noqa: E402
-import ue_test_report  # noqa: E402
+import ue_artifacts
+import ue_config
+import ue_init_repo
+import ue_inject_version
+import ue_release_plan
+import ue_test_report
 
 
 class _FakePaginator:
@@ -68,7 +69,9 @@ class _FakeS3:
         ExtraArgs: dict[str, Any] | None = None,
         Config: Any = None,
     ) -> None:
-        self.copied.append({"source": copy_source, "bucket": bucket, "key": key, "extra": ExtraArgs})
+        self.copied.append(
+            {"source": copy_source, "bucket": bucket, "key": key, "extra": ExtraArgs}
+        )
         self.objects.append({"Key": key, "Size": 100})
 
     def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> None:
@@ -89,12 +92,22 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
     cfg = ue_config.load_config(tmp_path)
     assert cfg["project_name"] == "MyGame"
     assert cfg["test_filter"] == "MyGame."
+    assert cfg["lfs"] is True
     assert cfg["ci_targets"] == ["Linux"]
+    assert cfg["ci_run_tests"] is True
     assert cfg["release_targets"] == ["Win64", "Linux"]
+    assert cfg["release_run_tests"] is True
     assert cfg["keep_dev"] == 5
     assert cfg["cache_enabled"] is True
     assert cfg["cache_ddc"] is True
     assert cfg["cache_ubt"] is True
+
+    # --no-check-uproject 모드 (sparse-checkout 등)
+    uproj.unlink()
+    cfg_no_check = ue_config.load_config(tmp_path, check_uproject=False)
+    assert cfg_no_check["project_name"] == "MyGame"
+    with pytest.raises(ue_config.ConfigError, match="파일 없음"):
+        ue_config.load_config(tmp_path, check_uproject=True)
 
 
 @pytest.mark.parametrize(
@@ -102,10 +115,16 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
     [
         ({}, "필수 항목 누락"),
         ({"uproject": "Bad.txt"}, "확장자"),
+        ({"uproject": "A.uproject", "lfs": "yes"}, "lfs"),
         ({"uproject": "A.uproject", "unknown": 1}, "허용되지 않은 키"),
         ({"uproject": "A.uproject", "ci": {"targets": ["Mac"]}}, "허용되지 않은 타겟"),
+        ({"uproject": "A.uproject", "ci": {"run_tests": "no"}}, "ci.run_tests"),
+        ({"uproject": "A.uproject", "release": {"run_tests": 1}}, "release.run_tests"),
         ({"uproject": "A.uproject", "release": {"keep_dev": 0}}, "양의 정수"),
-        ({"uproject": "A.uproject", "release": {"configuration": "Debug"}}, "configuration"),
+        (
+            {"uproject": "A.uproject", "release": {"configuration": "Debug"}},
+            "configuration",
+        ),
     ],
 )
 def test_ue_config_rejects_invalid(raw: dict[str, Any], match: str) -> None:
@@ -121,42 +140,30 @@ def test_ue_release_plan_modes() -> None:
         "NEXT": "0.2.0",
         "LABEL": "0.2.0.dev4-g1234567",
         "IS_RELEASE": "false",
-        "FORCE_FULL_BUILD": "false",
     }
 
-    dev = ue_release_plan.decide(base | {"EVENT": "push", "REF": "refs/heads/main"}, set())
+    dev = ue_release_plan.decide(
+        base | {"EVENT": "push", "REF": "refs/heads/main"}, set()
+    )
     assert dev["mode"] == "dev"
     assert dev["tag"] == "v0.2.0.dev4-g1234567"
+    assert "reuse" not in dev
+    assert "dev_label" not in dev
 
     dry = ue_release_plan.decide(
-        base | {"EVENT": "workflow_dispatch", "REF": "refs/heads/main", "DRY_RUN": "true"},
+        base
+        | {"EVENT": "workflow_dispatch", "REF": "refs/heads/main", "DRY_RUN": "true"},
         set(),
     )
     assert dry["mode"] == "dry"
     assert dry["tag"] == "v0.2.0"
-    assert dry["reuse"] == "false"
-    assert dry["dev_label"] == ""
 
     release_dispatch = ue_release_plan.decide(
         base | {"EVENT": "workflow_dispatch", "REF": "refs/heads/main"},
         set(),
     )
     assert release_dispatch["mode"] == "release"
-    assert release_dispatch["reuse"] == "false"
     assert release_dispatch["create_tag"] == "true"
-    assert release_dispatch["dev_label"] == ""
-
-    full = ue_release_plan.decide(
-        base
-        | {
-            "EVENT": "workflow_dispatch",
-            "REF": "refs/heads/main",
-            "FORCE_FULL_BUILD": "true",
-        },
-        set(),
-    )
-    assert full["mode"] == "release"
-    assert full["reuse"] == "false"
 
     tag_push = ue_release_plan.decide(
         base
@@ -170,7 +177,6 @@ def test_ue_release_plan_modes() -> None:
     )
     assert tag_push["mode"] == "release"
     assert tag_push["create_tag"] == "false"
-    assert tag_push["reuse"] == "false"
 
 
 def test_ue_release_plan_workflow_guard() -> None:
@@ -183,7 +189,6 @@ def test_ue_release_plan_workflow_guard() -> None:
         "NEXT": "0.3.0",
         "LABEL": "0.3.0.dev1-gabcdef0",
         "IS_RELEASE": "false",
-        "FORCE_FULL_BUILD": "false",
     }
     with pytest.raises(ue_release_plan.PlanError, match="수동 태그"):
         ue_release_plan.decide(env, set(), workflows_differ=True)
@@ -192,6 +197,7 @@ def test_ue_release_plan_workflow_guard() -> None:
 def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:
     idx = tmp_path / "index.json"
     junit = tmp_path / "junit.xml"
+    summary_md = tmp_path / "summary.md"
 
     idx.write_text(
         json.dumps(
@@ -208,11 +214,27 @@ def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    summary = ue_test_report.convert_report(idx, junit)
-    assert summary["ok"] is True
-    assert summary["total"] == 1
+    rc_ok = ue_test_report.main(
+        [
+            "--index",
+            str(idx),
+            "--junit",
+            str(junit),
+            "--summary",
+            str(summary_md),
+            "--platform",
+            "Linux",
+        ]
+    )
+    assert rc_ok == 0
     assert junit.is_file()
+    md_ok = summary_md.read_text(encoding="utf-8")
+    assert "UE 자동화 테스트 결과 (Linux)" in md_ok
+    assert "| 총 테스트 | 1 |" in md_ok
+    assert "| 성공 | 1 |" in md_ok
+    assert "| 실패 | 0 |" in md_ok
 
+    summary_md.write_text("", encoding="utf-8")
     idx.write_text(
         json.dumps(
             {
@@ -228,30 +250,81 @@ def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    fail_summary = ue_test_report.convert_report(idx, junit)
-    assert fail_summary["ok"] is False
-    assert fail_summary["failed"] == 1
+    rc_fail = ue_test_report.main(
+        [
+            "--index",
+            str(idx),
+            "--junit",
+            str(junit),
+            "--summary",
+            str(summary_md),
+            "--platform",
+            "Win64",
+        ]
+    )
+    assert rc_fail == 1
+    md_fail = summary_md.read_text(encoding="utf-8")
+    assert "| 실패 | 1 |" in md_fail
+    assert "Sandbox.Smoke.Fail" in md_fail
+    assert "boom" in md_fail
 
+    summary_md.write_text("", encoding="utf-8")
     idx.write_text(json.dumps({"tests": []}), encoding="utf-8")
-    with pytest.raises(ValueError, match="0건"):
-        ue_test_report.convert_report(idx, junit)
+    rc_zero = ue_test_report.main(
+        ["--index", str(idx), "--junit", str(junit), "--summary", str(summary_md)]
+    )
+    assert rc_zero == 1
+    assert "0건" in summary_md.read_text(encoding="utf-8")
 
 
 def test_ue_artifacts_prune_numeric_order_and_protection() -> None:
     releases = [
-        {"tagName": "v0.1.0", "isPrerelease": False, "createdAt": "2026-12-01T00:00:00Z"},
-        {"tagName": "0.2.0.dev2-g2222222", "isPrerelease": True, "createdAt": "2026-12-02T00:00:00Z"},
-        {"tagName": "v0.2.0.dev9-g9999999", "isPrerelease": True, "createdAt": "2026-12-09T00:00:00Z"},
-        {"tagName": "v0.2.0.dev10-gaaaaaaa", "isPrerelease": True, "createdAt": "2026-12-10T00:00:00Z"},
-        {"tagName": "dev-0.2.0.dev3-g3333333", "isPrerelease": True, "createdAt": "2026-12-03T00:00:00Z"},
-        {"tagName": "0.2.0.dev8-g8888888", "isPrerelease": True, "createdAt": "2026-12-08T00:00:00Z"},
-        {"tagName": "v0.2.0.dev7-g7777777", "isPrerelease": True, "createdAt": "2026-12-07T00:00:00Z"},
+        {
+            "tagName": "v0.1.0",
+            "isPrerelease": False,
+            "createdAt": "2026-12-01T00:00:00Z",
+        },
+        {
+            "tagName": "0.2.0.dev2-g2222222",
+            "isPrerelease": True,
+            "createdAt": "2026-12-02T00:00:00Z",
+        },
+        {
+            "tagName": "v0.2.0.dev9-g9999999",
+            "isPrerelease": True,
+            "createdAt": "2026-12-09T00:00:00Z",
+        },
+        {
+            "tagName": "v0.2.0.dev10-gaaaaaaa",
+            "isPrerelease": True,
+            "createdAt": "2026-12-10T00:00:00Z",
+        },
+        {
+            "tagName": "dev-0.2.0.dev3-g3333333",
+            "isPrerelease": True,
+            "createdAt": "2026-12-03T00:00:00Z",
+        },
+        {
+            "tagName": "0.2.0.dev8-g8888888",
+            "isPrerelease": True,
+            "createdAt": "2026-12-08T00:00:00Z",
+        },
+        {
+            "tagName": "v0.2.0.dev7-g7777777",
+            "isPrerelease": True,
+            "createdAt": "2026-12-07T00:00:00Z",
+        },
     ]
     targets = ue_artifacts.select_prune_targets(releases, keep=5)
     assert [t["tagName"] for t in targets] == ["0.2.0.dev2-g2222222"]
     assert ue_artifacts.parse_dev_sort_key("v0.2.0") is None
-    assert ue_artifacts.strip_dev_prefix("v0.2.0.dev9-g9999999") == "v0.2.0.dev9-g9999999"
-    assert ue_artifacts.strip_dev_prefix("dev-0.2.0.dev3-g3333333") == "0.2.0.dev3-g3333333"
+    assert (
+        ue_artifacts.strip_dev_prefix("v0.2.0.dev9-g9999999") == "v0.2.0.dev9-g9999999"
+    )
+    assert (
+        ue_artifacts.strip_dev_prefix("dev-0.2.0.dev3-g3333333")
+        == "0.2.0.dev3-g3333333"
+    )
 
 
 def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
@@ -286,8 +359,16 @@ def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
         if args[:2] == ["release", "list"]:
             return json.dumps(
                 [
-                    {"tagName": "0.2.0.dev4-g1234567", "isPrerelease": True, "createdAt": "2026-12-04T00:00:00Z"},
-                    {"tagName": "0.2.0.dev1-g0000001", "isPrerelease": True, "createdAt": "2026-12-01T00:00:00Z"},
+                    {
+                        "tagName": "0.2.0.dev4-g1234567",
+                        "isPrerelease": True,
+                        "createdAt": "2026-12-04T00:00:00Z",
+                    },
+                    {
+                        "tagName": "0.2.0.dev1-g0000001",
+                        "isPrerelease": True,
+                        "createdAt": "2026-12-01T00:00:00Z",
+                    },
                 ]
             )
         return ""
@@ -356,8 +437,8 @@ def test_ue_inject_version_cases(tmp_path: Path) -> None:
     # 다른 섹션과 +Array= 중복 키 보존 확인 (섹션 미존재)
     ini_path.write_text(
         "[/Script/UnrealEd.ProjectPackagingSettings]\n"
-        "+MapsToCook=(FilePath=\"/Game/A\")\n"
-        "+MapsToCook=(FilePath=\"/Game/B\")\n",
+        '+MapsToCook=(FilePath="/Game/A")\n'
+        '+MapsToCook=(FilePath="/Game/B")\n',
         encoding="utf-8",
     )
     inserted_sec = ue_inject_version.inject_version(uproj, "0.2.0.dev2-g2222222")
@@ -397,3 +478,57 @@ def test_ue_inject_version_cases(tmp_path: Path) -> None:
         ue_inject_version.inject_version(uproj, "   ")
     with pytest.raises(ValueError, match="개행"):
         ue_inject_version.inject_version(uproj, "v1.0.0\nEvilKey=1")
+
+
+def test_ue_init_repo_lifecycle(tmp_path: Path) -> None:
+    def fake_gh(args: list[str]) -> str:
+        if args[0] == "variable":
+            return json.dumps([{"name": "UE_REGISTRY"}])
+        return json.dumps([{"name": "UE_REGISTRY_USER"}, {"name": "UE_REGISTRY_TOKEN"}])
+
+    dry = ue_init_repo.init_repo(
+        tmp_path,
+        "ProjectTest/ProjectTest.uproject",
+        gh_repo="E4-Unreal/project-test",
+        dry_run=True,
+        gh_runner=fake_gh,
+    )
+    assert dry["ok"] is True
+    assert dry["dry_run"] is True
+    assert dry["missing_variables"] == ["ARTIFACTS_ENDPOINT"]
+    assert dry["missing_secrets"] == ["ARTIFACTS_ACCESS_KEY", "ARTIFACTS_SECRET_KEY"]
+    assert not (tmp_path / ".github" / "config" / "ue.toml").exists()
+
+    created = ue_init_repo.init_repo(
+        tmp_path,
+        "ProjectTest/ProjectTest.uproject",
+        run_tests=False,
+        lfs=False,
+    )
+    assert created["ok"] is True
+    cfg = ue_config.load_config(tmp_path, check_uproject=False)
+    assert cfg["project_name"] == "ProjectTest"
+    assert cfg["test_filter"] == "ProjectTest."
+    assert cfg["lfs"] is False
+    assert cfg["ci_run_tests"] is False
+    assert cfg["release_run_tests"] is False
+
+    rel_yml = (tmp_path / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "'!v*.dev*'" in rel_yml
+    prune_yml = (tmp_path / ".github" / "workflows" / "prune.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "default: ''" in prune_yml
+
+    with pytest.raises(FileExistsError, match="충돌"):
+        ue_init_repo.init_repo(tmp_path, "ProjectTest/ProjectTest.uproject")
+
+    forced = ue_init_repo.init_repo(
+        tmp_path,
+        "ProjectTest/ProjectTest.uproject",
+        force=True,
+    )
+    assert forced["ok"] is True
+    assert ue_config.load_config(tmp_path, check_uproject=False)["lfs"] is True

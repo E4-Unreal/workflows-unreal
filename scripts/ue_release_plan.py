@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UE 릴리스 실행 모드 결정 CLI (개발판·정식판 승격·전체 빌드·dry run·무작업)."""
+"""UE 릴리스 실행 모드 결정 CLI (개발판·정식판·dry run·무작업)."""
 
 from __future__ import annotations
 
@@ -43,8 +43,6 @@ def _result(mode: str, why: str, **values: str) -> dict[str, str]:
         "channel": "",
         "version": "",
         "tag": "",
-        "dev_label": "",
-        "reuse": "false",
         "create_tag": "false",
         "why": why,
     }
@@ -116,8 +114,6 @@ def decide(
             why,
             version=next_ver,
             tag=tag,
-            reuse="false",
-            dev_label="",
         )
 
     branch = _release_branch(env)
@@ -140,8 +136,6 @@ def decide(
     }
     if branch != default:
         return _result("release", f"{branch} 브랜치 전체 빌드", **release)
-    if env.get("FORCE_FULL_BUILD") == "true":
-        return _result("release", "수동 전체 빌드 요청(force_full_build)", **release)
     return _result("release", "정식판 버전 주입 패키징", **release)
 
 
@@ -200,8 +194,6 @@ def format_summary(plan: Mapping[str, str], env: Mapping[str, str], workflows_di
     if plan["tag"]:
         lines.append(f"- 판: `{plan['tag']}`")
     lines.append(f"- 방식: {plan['why']}")
-    if plan["reuse"] == "true" and plan["dev_label"]:
-        lines.append(f"- 승격 대상 개발판: `{plan['dev_label']}`")
     if plan["mode"] == "dry" and workflows_differ and env["IS_RELEASE"] != "true":
         lines.append(f"- 주의: {_hand_tag_guide(plan['tag'], env['SHA'])}")
     return "\n".join(lines) + "\n"
@@ -229,7 +221,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     env = {key: os.environ[key] for key in ENV_KEYS}
-    env["FORCE_FULL_BUILD"] = os.environ.get("FORCE_FULL_BUILD", "false")
 
     try:
         tags = _git_tags(args.repo)

@@ -6,8 +6,8 @@ on:
       keep:
         description: 유지할 최신 개발판 개수
         required: false
-        type: number
-        default: 5
+        type: string
+        default: '5'
       dry_run:
         description: true면 삭제하지 않고 대상 목록만 출력
         required: false

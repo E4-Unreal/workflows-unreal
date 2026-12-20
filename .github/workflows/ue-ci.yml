@@ -381,7 +381,7 @@ jobs:
             "-w", "C:\workspace",
             $env:IMAGE,
             "powershell", "-NoProfile", "-Command",
-            "& 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
+            "& 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; `$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoSound -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
           )
           & docker @dockerArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -126,7 +126,7 @@ def test_ue_release_plan_modes() -> None:
 
     dev = ue_release_plan.decide(base | {"EVENT": "push", "REF": "refs/heads/main"}, set())
     assert dev["mode"] == "dev"
-    assert dev["tag"] == "0.2.0.dev4-g1234567"
+    assert dev["tag"] == "v0.2.0.dev4-g1234567"
 
     dry = ue_release_plan.decide(
         base | {"EVENT": "workflow_dispatch", "REF": "refs/heads/main", "DRY_RUN": "true"},
@@ -241,14 +241,17 @@ def test_ue_artifacts_prune_numeric_order_and_protection() -> None:
     releases = [
         {"tagName": "v0.1.0", "isPrerelease": False, "createdAt": "2026-12-01T00:00:00Z"},
         {"tagName": "0.2.0.dev2-g2222222", "isPrerelease": True, "createdAt": "2026-12-02T00:00:00Z"},
-        {"tagName": "0.2.0.dev9-g9999999", "isPrerelease": True, "createdAt": "2026-12-09T00:00:00Z"},
-        {"tagName": "0.2.0.dev10-gaaaaaaa", "isPrerelease": True, "createdAt": "2026-12-10T00:00:00Z"},
+        {"tagName": "v0.2.0.dev9-g9999999", "isPrerelease": True, "createdAt": "2026-12-09T00:00:00Z"},
+        {"tagName": "v0.2.0.dev10-gaaaaaaa", "isPrerelease": True, "createdAt": "2026-12-10T00:00:00Z"},
         {"tagName": "dev-0.2.0.dev3-g3333333", "isPrerelease": True, "createdAt": "2026-12-03T00:00:00Z"},
         {"tagName": "0.2.0.dev8-g8888888", "isPrerelease": True, "createdAt": "2026-12-08T00:00:00Z"},
-        {"tagName": "0.2.0.dev7-g7777777", "isPrerelease": True, "createdAt": "2026-12-07T00:00:00Z"},
+        {"tagName": "v0.2.0.dev7-g7777777", "isPrerelease": True, "createdAt": "2026-12-07T00:00:00Z"},
     ]
     targets = ue_artifacts.select_prune_targets(releases, keep=5)
     assert [t["tagName"] for t in targets] == ["0.2.0.dev2-g2222222"]
+    assert ue_artifacts.parse_dev_sort_key("v0.2.0") is None
+    assert ue_artifacts.strip_dev_prefix("v0.2.0.dev9-g9999999") == "v0.2.0.dev9-g9999999"
+    assert ue_artifacts.strip_dev_prefix("dev-0.2.0.dev3-g3333333") == "0.2.0.dev3-g3333333"
 
 
 def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:

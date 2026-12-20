@@ -101,7 +101,7 @@ def decide(
             "기본 브랜치 push 개발판",
             channel="dev",
             version=dev_match.group(1),
-            tag=label,
+            tag=f"v{label}",
         )
 
     if env["EVENT"] != "workflow_dispatch":

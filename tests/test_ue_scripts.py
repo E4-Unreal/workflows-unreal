@@ -15,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ue_artifacts  # noqa: E402
 import ue_config  # noqa: E402
+import ue_inject_version  # noqa: E402
 import ue_release_plan  # noqa: E402
 import ue_test_report  # noqa: E402
 
@@ -133,16 +134,17 @@ def test_ue_release_plan_modes() -> None:
     )
     assert dry["mode"] == "dry"
     assert dry["tag"] == "v0.2.0"
-    assert dry["reuse"] == "true"
+    assert dry["reuse"] == "false"
+    assert dry["dev_label"] == ""
 
-    promote = ue_release_plan.decide(
+    release_dispatch = ue_release_plan.decide(
         base | {"EVENT": "workflow_dispatch", "REF": "refs/heads/main"},
         set(),
     )
-    assert promote["mode"] == "release"
-    assert promote["reuse"] == "true"
-    assert promote["create_tag"] == "true"
-    assert promote["dev_label"] == "0.2.0.dev4-g1234567"
+    assert release_dispatch["mode"] == "release"
+    assert release_dispatch["reuse"] == "false"
+    assert release_dispatch["create_tag"] == "true"
+    assert release_dispatch["dev_label"] == ""
 
     full = ue_release_plan.decide(
         base
@@ -335,3 +337,60 @@ def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
     )
     assert real["delete_count"] == 1
     assert s3.deleted == ["repo/0.2.0.dev1-g0000001/old.zip"]
+
+
+def test_ue_inject_version_cases(tmp_path: Path) -> None:
+    uproj = tmp_path / "Sandbox" / "Sandbox.uproject"
+    uproj.parent.mkdir(parents=True)
+    uproj.write_text('{"EngineAssociation": "5.9"}', encoding="utf-8")
+    ini_path = tmp_path / "Sandbox" / "Config" / "DefaultGame.ini"
+
+    created = ue_inject_version.inject_version(uproj, "0.2.0.dev1-g1111111")
+    assert created["action"] == "created"
+    assert created["ok"] is True
+    assert "ProjectVersion=0.2.0.dev1-g1111111" in ini_path.read_text(encoding="utf-8")
+
+    # 다른 섹션과 +Array= 중복 키 보존 확인 (섹션 미존재)
+    ini_path.write_text(
+        "[/Script/UnrealEd.ProjectPackagingSettings]\n"
+        "+MapsToCook=(FilePath=\"/Game/A\")\n"
+        "+MapsToCook=(FilePath=\"/Game/B\")\n",
+        encoding="utf-8",
+    )
+    inserted_sec = ue_inject_version.inject_version(uproj, "0.2.0.dev2-g2222222")
+    assert inserted_sec["action"] == "inserted"
+    text_sec = ini_path.read_text(encoding="utf-8")
+    assert '+MapsToCook=(FilePath="/Game/A")' in text_sec
+    assert '+MapsToCook=(FilePath="/Game/B")' in text_sec
+    assert "ProjectVersion=0.2.0.dev2-g2222222" in text_sec
+
+    # 섹션 존재, ProjectVersion 키 미존재
+    ini_path.write_text(
+        "[/Script/EngineSettings.GeneralProjectSettings]\n"
+        "ProjectName=Sandbox\n\n"
+        "[/Script/Other.Settings]\n"
+        "Flag=true\n",
+        encoding="utf-8",
+    )
+    inserted_key = ue_inject_version.inject_version(uproj, "v0.2.0")
+    assert inserted_key["action"] == "inserted"
+    text_key = ini_path.read_text(encoding="utf-8")
+    assert "ProjectName=Sandbox\nProjectVersion=v0.2.0\n" in text_key
+    assert "[/Script/Other.Settings]\nFlag=true\n" in text_key
+
+    # 기존 ProjectVersion 갱신 + dry-run 미변경 확인
+    dry = ue_inject_version.inject_version(uproj, "v9.9.9", dry_run=True)
+    assert dry["action"] == "updated"
+    assert "ProjectVersion=v0.2.0" in ini_path.read_text(encoding="utf-8")
+
+    updated = ue_inject_version.inject_version(uproj, "v0.3.0")
+    assert updated["action"] == "updated"
+    text_upd = ini_path.read_text(encoding="utf-8")
+    assert "ProjectVersion=v0.3.0" in text_upd
+    assert "ProjectVersion=v0.2.0" not in text_upd
+    assert "ProjectName=Sandbox" in text_upd
+
+    with pytest.raises(ValueError, match="비어"):
+        ue_inject_version.inject_version(uproj, "   ")
+    with pytest.raises(ValueError, match="개행"):
+        ue_inject_version.inject_version(uproj, "v1.0.0\nEvilKey=1")

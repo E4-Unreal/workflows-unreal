@@ -9,11 +9,12 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | 경로 | 역할 |
 |---|---|
 | `.github/workflows/ue-ci.yml` | PR 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64`) 및 squash 병합 |
-| `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·수동 정식판 승격(`s3.copy()`)·태그 push 전체 빌드·MinIO 업로드 |
+| `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 |
 | `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
 | `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
 | `scripts/ue_config.py` | `.github/config/ue.toml` 파싱 및 스키마 검증 |
+| `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드 결정 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정 및 JUnit XML 변환 |
 | `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·승격·개발판 정리 |
@@ -54,7 +55,7 @@ windows = "vm-windows-xlarge"
 ## 캐시 및 아티팩트 정책
 
 - **대용량 아티팩트**: 패키징 결과물(`.zip`·`.tar.gz`)은 사설 S3(MinIO) 저장소에 멀티파트로 업로드하고, GitHub Release 본문에 다운로드 링크와 `SHA256SUMS` 파일을 첨부합니다.
-- **정식판 승격**: `main`에서 `release.yml`을 `dry_run=false`로 수동 실행하면 같은 커밋 개발판을 `s3.copy()` 멀티파트 복사로 승격해 재빌드를 생략합니다.
+- **정식판 재빌드 및 버전 주입**: 모든 개발판(`0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신한다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함된다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
 - **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 공유 DDC 읽기 전용과 워크스페이스 로컬 쓰기 DDC로 분리하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
 

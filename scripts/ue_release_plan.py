@@ -111,23 +111,13 @@ def decide(
     tag = f"v{next_ver}"
     if env["DRY_RUN"] == "true":
         why = "정식 태그 커밋 확인(dry run)" if tagged else "다음 판 확인(dry run)"
-        reuse = (
-            "true"
-            if (
-                not tagged
-                and _release_branch(env) == default
-                and dev_match
-                and env.get("FORCE_FULL_BUILD") != "true"
-            )
-            else "false"
-        )
         return _result(
             "dry",
             why,
             version=next_ver,
             tag=tag,
-            reuse=reuse,
-            dev_label=label if reuse == "true" else "",
+            reuse="false",
+            dev_label="",
         )
 
     branch = _release_branch(env)
@@ -152,15 +142,7 @@ def decide(
         return _result("release", f"{branch} 브랜치 전체 빌드", **release)
     if env.get("FORCE_FULL_BUILD") == "true":
         return _result("release", "수동 전체 빌드 요청(force_full_build)", **release)
-    if not dev_match:
-        return _result("release", f"개발판 표기 없음 전체 빌드: {label}", **release)
-    return _result(
-        "release",
-        "main 개발판 승격(미존재 시 중단)",
-        reuse="true",
-        dev_label=label,
-        **release,
-    )
+    return _result("release", "정식판 버전 주입 패키징", **release)
 
 
 def _git_tags(repo: Path) -> set[str]:

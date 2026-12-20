@@ -146,7 +146,7 @@ jobs:
   build-test-package-linux:
     needs: plan
     if: >-
-      ${{ (needs.plan.outputs.mode == 'dev' || (needs.plan.outputs.mode == 'release' && needs.plan.outputs.reuse != 'true'))
+      ${{ (needs.plan.outputs.mode == 'dev' || needs.plan.outputs.mode == 'release')
       && needs.plan.outputs.run_linux == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner_linux }}
     timeout-minutes: 180
@@ -251,6 +251,10 @@ jobs:
             mkdir -p /ue-ddc/ddc
             DDC_ARGS="-v /ue-ddc/ddc:/ue-ddc -e UE_LocalDataCachePath=/ue-ddc"
           fi
+
+          python3 .ue-workflows/scripts/ue_inject_version.py \
+            --uproject "${WORK}/${UPROJECT_REL}" \
+            --version "$LABEL"
 
           chmod -R a+rwX "${WORK}"
           # shellcheck disable=SC2086
@@ -360,7 +364,7 @@ jobs:
   build-test-package-win64:
     needs: plan
     if: >-
-      ${{ (needs.plan.outputs.mode == 'dev' || (needs.plan.outputs.mode == 'release' && needs.plan.outputs.reuse != 'true'))
+      ${{ (needs.plan.outputs.mode == 'dev' || needs.plan.outputs.mode == 'release')
       && needs.plan.outputs.run_win64 == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner_windows }}
     timeout-minutes: 180
@@ -456,6 +460,11 @@ jobs:
             $ddcArgs = @("-v", "${ddcHost}:C:\ue-ddc", "-e", "UE-LocalDataCachePath=C:\ue-ddc")
           }
 
+          uv run --script .ue-workflows/scripts/ue_inject_version.py `
+            --uproject "$work\$uprojectWin" `
+            --version $env:LABEL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Write-Host "=== 1. Win64 에디터 빌드 · NullRHI 자동화 테스트 ==="
           $testArgs = @("run", "--rm", "-v", "${work}:C:\workspace") + $ddcArgs + @(
             "-w", "C:\workspace",
@@ -542,76 +551,15 @@ jobs:
           path: app/TestResults/
           if-no-files-found: ignore
 
-  promote-check:
-    needs: plan
-    if: ${{ needs.plan.outputs.mode == 'release' && needs.plan.outputs.reuse == 'true' }}
-    runs-on: ${{ inputs.runner_light }}
-    timeout-minutes: 30
-    outputs:
-      win_file: ${{ steps.promote.outputs.win_file }}
-      win_sha: ${{ steps.promote.outputs.win_sha }}
-      linux_file: ${{ steps.promote.outputs.linux_file }}
-      linux_sha: ${{ steps.promote.outputs.linux_sha }}
-    steps:
-      - name: 공용 스크립트 체크아웃
-        uses: actions/checkout@v4
-        with:
-          repository: E4-Unreal/workflows-unreal
-          ref: ${{ inputs.workflows_ref }}
-          path: .ue-workflows
-          persist-credentials: false
-
-      - name: gh CLI 준비
-        run: |
-          if ! command -v gh >/dev/null 2>&1; then
-            curl -fsSL https://github.com/cli/cli/releases/download/v2.67.0/gh_2.67.0_linux_amd64.tar.gz \
-              | sudo tar -xz --strip-components=2 -C /usr/local/bin gh_2.67.0_linux_amd64/bin/gh
-          fi
-
-      - name: 개발판 아티팩트 멀티파트 승격 (MinIO)
-        id: promote
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          DEV_LABEL: ${{ needs.plan.outputs.dev_label }}
-          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-          EXPECTED_SHA: ${{ github.sha }}
-          ENDPOINT: ${{ inputs.artifacts_endpoint }}
-          BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
-          ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
-          ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
-        run: |
-          set -euo pipefail
-          if ! command -v uv >/dev/null 2>&1; then
-            curl -LsSf https://astral.sh/uv/install.sh | sh
-            export PATH="$HOME/.local/bin:$PATH"
-          fi
-          uv run --script .ue-workflows/scripts/ue_artifacts.py promote \
-            --repo "$REPO" \
-            --repo-name "$REPO_NAME" \
-            --dev-label "$DEV_LABEL" \
-            --release-tag "$RELEASE_TAG" \
-            --expected-sha "$EXPECTED_SHA" \
-            --endpoint "$ENDPOINT" \
-            --bucket "$BUCKET" \
-            --github-output "$GITHUB_OUTPUT"
-
   publish:
-    needs: [plan, build-test-package-linux, build-test-package-win64, promote-check]
+    needs: [plan, build-test-package-linux, build-test-package-win64]
     if: >-
       ${{ always()
       && needs.plan.result == 'success'
       && (needs.plan.outputs.mode == 'dev' || needs.plan.outputs.mode == 'release')
-      && (
-        (needs.plan.outputs.reuse == 'true' && needs.promote-check.result == 'success')
-        || (
-          needs.plan.outputs.reuse != 'true'
-          && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-linux.result == 'skipped')
-          && (needs.build-test-package-win64.result == 'success' || needs.build-test-package-win64.result == 'skipped')
-          && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-win64.result == 'success')
-        )
-      ) }}
+      && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-linux.result == 'skipped')
+      && (needs.build-test-package-win64.result == 'success' || needs.build-test-package-win64.result == 'skipped')
+      && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-win64.result == 'success') }}
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 20
     permissions:
@@ -654,35 +602,18 @@ jobs:
           SHA: ${{ github.sha }}
           MODE: ${{ needs.plan.outputs.mode }}
           TAG: ${{ needs.plan.outputs.tag }}
-          REUSE: ${{ needs.plan.outputs.reuse }}
           ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
           ENDPOINT: ${{ inputs.artifacts_endpoint }}
           BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
           KEEP_DEV: ${{ fromJSON(needs.plan.outputs.config).keep_dev }}
-          LIN_FILE_B: ${{ needs.build-test-package-linux.outputs.filename }}
-          LIN_SHA_B: ${{ needs.build-test-package-linux.outputs.sha256 }}
-          WIN_FILE_B: ${{ needs.build-test-package-win64.outputs.filename }}
-          WIN_SHA_B: ${{ needs.build-test-package-win64.outputs.sha256 }}
-          LIN_FILE_P: ${{ needs.promote-check.outputs.linux_file }}
-          LIN_SHA_P: ${{ needs.promote-check.outputs.linux_sha }}
-          WIN_FILE_P: ${{ needs.promote-check.outputs.win_file }}
-          WIN_SHA_P: ${{ needs.promote-check.outputs.win_sha }}
+          LIN_FILE: ${{ needs.build-test-package-linux.outputs.filename }}
+          LIN_SHA: ${{ needs.build-test-package-linux.outputs.sha256 }}
+          WIN_FILE: ${{ needs.build-test-package-win64.outputs.filename }}
+          WIN_SHA: ${{ needs.build-test-package-win64.outputs.sha256 }}
           ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
           ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
         run: |
           set -euo pipefail
-          if [ "$REUSE" = "true" ]; then
-            WIN_FILE="$WIN_FILE_P"
-            WIN_SHA="$WIN_SHA_P"
-            LIN_FILE="$LIN_FILE_P"
-            LIN_SHA="$LIN_SHA_P"
-          else
-            WIN_FILE="$WIN_FILE_B"
-            WIN_SHA="$WIN_SHA_B"
-            LIN_FILE="$LIN_FILE_B"
-            LIN_SHA="$LIN_SHA_B"
-          fi
-
           TMP_DIR="$(mktemp -d)"
           NOTES="${TMP_DIR}/notes.md"
           SUMS="${TMP_DIR}/SHA256SUMS"

@@ -1,9 +1,7 @@
 name: Sync UE Linux Image
 
+# 주간 예약은 비공개 저장소 workflows-unreal-sandbox 의 sync-ue-image.yml 에 있다(공개 저장소의 job 은 조직 러너를 배정받지 못함).
 on:
-  schedule:
-    # 매주 월요일 04:00 KST (UTC 일요일 19:00)
-    - cron: '0 19 * * 0'
   workflow_dispatch:
     inputs:
       version:

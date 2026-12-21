@@ -70,7 +70,8 @@ python3 scripts/ue_init_repo.py \
 
 ## 캐시 및 아티팩트 정책
 
-- **대용량 아티팩트**: 패키징 결과물(`.zip`·`.tar.gz`)은 사설 S3(MinIO) 저장소에 멀티파트로 업로드하고, GitHub Release 본문에 다운로드 링크와 `SHA256SUMS` 파일을 첨부합니다.
+- **대용량 아티팩트**: 패키징 결과물(`.zip`·`.tar.gz`)은 사설 S3(MinIO) 저장소에 멀티파트로 업로드하고, GitHub Release 본문에 다운로드 링크와 `SHA256SUMS` 파일을 첨부합니다. 압축 해제 시 최상위 폴더명은 파일명(확장자 제외)과 동일한 `<ProjectName>-<Target>-<Configuration>-<Tag>`(예: `DigitalTwin-Win64-Shipping-v0.1.0.dev343-g4368213`)로 정규화됩니다.
+- **Release 제목**: 정식판·개발판 모두 태그 그대로(`vX.Y.Z`, `vX.Y.Z.devN-g<sha>`) 사용하며, 개발판은 GitHub Release의 `Pre-release` 플래그로 구분합니다.
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
 - **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.

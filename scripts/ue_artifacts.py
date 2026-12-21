@@ -273,6 +273,50 @@ def cmd_promote(
     return result
 
 
+def prepare_archive_dir(archive_dir: Path, folder_name: str) -> dict[str, Any]:
+    """UE BuildArchive 최상위 폴더명을 아카이브 파일명(확장자 제외)으로 정규화."""
+    name = folder_name.strip()
+    if (
+        not name
+        or name in (".", "..")
+        or any(ch in name for ch in ("/", "\\", "\n", "\r"))
+    ):
+        raise ValueError(f"폴더명 검증 실패: {folder_name!r}")
+    if not archive_dir.is_dir():
+        raise FileNotFoundError(f"아카이브 디렉토리 조회 실패: {archive_dir} 없음")
+
+    entries = sorted(archive_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        raise ValueError(f"아카이브 대상 디렉토리가 비어 있음: {archive_dir}")
+
+    target = archive_dir / name
+    if len(entries) == 1 and entries[0].is_dir():
+        if entries[0].name == name:
+            action = "unchanged"
+        else:
+            entries[0].rename(target)
+            action = "renamed"
+    else:
+        target.mkdir(exist_ok=True)
+        for entry in entries:
+            if entry == target:
+                continue
+            entry.rename(target / entry.name)
+        action = "wrapped"
+
+    return {
+        "ok": True,
+        "folder_name": name,
+        "action": action,
+        "path": str(target),
+    }
+
+
+def cmd_prepare_dir(args: argparse.Namespace) -> dict[str, Any]:
+    """아카이브 최상위 폴더명 정규화 서브커맨드."""
+    return prepare_archive_dir(args.archive_dir, args.folder_name)
+
+
 def cmd_prune(
     args: argparse.Namespace,
     s3: Any | None = None,
@@ -361,6 +405,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
     p_pr.add_argument("--github-output", type=Path, default=None, help="GITHUB_OUTPUT 파일 경로")
 
+    p_dir = sub.add_parser("prepare-dir", help="아카이브 최상위 폴더명 정규화")
+    p_dir.add_argument("--archive-dir", type=Path, required=True, help="UE BuildArchive 디렉토리 경로")
+    p_dir.add_argument("--folder-name", required=True, help="정규화할 최상위 폴더명")
+
     p_rm = sub.add_parser("prune", help="오래된 개발판 Release·태그·S3 객체 정리")
     p_rm.add_argument("--repo", required=True, help="GitHub 저장소 (owner/name)")
     p_rm.add_argument("--repo-name", required=True, help="S3 경로용 저장소 이름")
@@ -381,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
             out = cmd_upload(args)
         elif args.command == "promote":
             out = cmd_promote(args)
+        elif args.command == "prepare-dir":
+            out = cmd_prepare_dir(args)
         else:
             out = cmd_prune(args)
     except Exception as exc:

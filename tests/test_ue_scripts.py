@@ -423,6 +423,65 @@ def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
     assert s3.deleted == ["repo/0.2.0.dev1-g0000001/old.zip"]
 
 
+def test_ue_artifacts_prepare_archive_dir(tmp_path: Path) -> None:
+    win_archive = tmp_path / "win_archive"
+    win_dir = win_archive / "Windows"
+    win_dir.mkdir(parents=True)
+    (win_dir / "DigitalTwin.exe").write_bytes(b"exe")
+
+    win_stem = "DigitalTwin-Win64-Shipping-v0.1.0.dev343-g4368213"
+    res_win = ue_artifacts.prepare_archive_dir(win_archive, win_stem)
+    assert res_win["ok"] is True
+    assert res_win["action"] == "renamed"
+    assert res_win["folder_name"] == win_stem
+    assert (win_archive / win_stem / "DigitalTwin.exe").read_bytes() == b"exe"
+
+    # 멱등성 확인
+    res_same = ue_artifacts.prepare_archive_dir(win_archive, win_stem)
+    assert res_same["action"] == "unchanged"
+
+    # Linux 단일 폴더 리네임
+    linux_archive = tmp_path / "linux_archive"
+    linux_dir = linux_archive / "Linux"
+    linux_dir.mkdir(parents=True)
+    (linux_dir / "DigitalTwin.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    linux_stem = "DigitalTwin-Linux-Shipping-v0.1.0"
+    assert (
+        ue_artifacts.main(
+            [
+                "prepare-dir",
+                "--archive-dir",
+                str(linux_archive),
+                "--folder-name",
+                linux_stem,
+            ]
+        )
+        == 0
+    )
+    assert (linux_archive / linux_stem / "DigitalTwin.sh").is_file()
+
+    # 다중 항목 감싸기
+    multi_archive = tmp_path / "multi_archive"
+    (multi_archive / "Engine").mkdir(parents=True)
+    (multi_archive / "README.txt").write_text("info", encoding="utf-8")
+    res_wrap = ue_artifacts.prepare_archive_dir(multi_archive, win_stem)
+    assert res_wrap["action"] == "wrapped"
+    assert (multi_archive / win_stem / "Engine").is_dir()
+    assert (multi_archive / win_stem / "README.txt").is_file()
+
+    # 빈 디렉토리·미존재 경로·잘못된 폴더명 검증
+    empty_archive = tmp_path / "empty_archive"
+    empty_archive.mkdir()
+    with pytest.raises(ValueError, match="비어"):
+        ue_artifacts.prepare_archive_dir(empty_archive, win_stem)
+    with pytest.raises(FileNotFoundError, match="없음"):
+        ue_artifacts.prepare_archive_dir(tmp_path / "missing", win_stem)
+    for bad in ("", "   ", ".", "..", "a/b", "a\\b", "a\nb"):
+        with pytest.raises(ValueError, match="폴더명 검증 실패"):
+            ue_artifacts.prepare_archive_dir(win_archive, bad)
+
+
 def test_ue_inject_version_cases(tmp_path: Path) -> None:
     uproj = tmp_path / "Sandbox" / "Sandbox.uproject"
     uproj.parent.mkdir(parents=True)

@@ -347,8 +347,12 @@ jobs:
             fi
           fi
 
-          ARCHIVE_NAME="${PROJECT_NAME}-Linux-${BUILD_CFG}-${LABEL}.tar.gz"
-          tar -C "${WORK}/BuildArchive" -czf "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" .
+          ARCHIVE_STEM="${PROJECT_NAME}-Linux-${BUILD_CFG}-${LABEL}"
+          python3 .ue-workflows/scripts/ue_artifacts.py prepare-dir \
+            --archive-dir "${WORK}/BuildArchive" \
+            --folder-name "$ARCHIVE_STEM"
+          ARCHIVE_NAME="${ARCHIVE_STEM}.tar.gz"
+          tar -C "${WORK}/BuildArchive" -czf "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" "$ARCHIVE_STEM"
           echo "archive_file=${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
           ls -lh "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}"
           df -h "${GITHUB_WORKSPACE}"
@@ -590,9 +594,14 @@ jobs:
             }
           }
 
-          $archiveName = "$($cfg.project_name)-Win64-$buildCfg-$($env:LABEL).zip"
+          $archiveStem = "$($cfg.project_name)-Win64-$buildCfg-$($env:LABEL)"
+          uv run --script .ue-workflows/scripts/ue_artifacts.py prepare-dir `
+            --archive-dir "$work\BuildArchive" `
+            --folder-name $archiveStem
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archiveName = "${archiveStem}.zip"
           $archivePath = Join-Path $env:GITHUB_WORKSPACE $archiveName
-          Compress-Archive -Path "$work\BuildArchive\*" -DestinationPath $archivePath -Force
+          Compress-Archive -Path (Join-Path "$work\BuildArchive" $archiveStem) -DestinationPath $archivePath -Force
           $sizeMb = [math]::Round((Get-Item $archivePath).Length / 1MB, 1)
           Write-Host "Win64 아카이브 생성 완료: $archiveName (${sizeMb} MB)"
           "archive_file=$archivePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -710,11 +719,10 @@ jobs:
             fi
           } > "$NOTES"
 
+          TITLE="$TAG"
           if [ "$MODE" = "release" ]; then
-            TITLE="$TAG"
             PRERELEASE_FLAG=""
           else
-            TITLE="${TAG} (dev)"
             PRERELEASE_FLAG="--prerelease"
           fi
 

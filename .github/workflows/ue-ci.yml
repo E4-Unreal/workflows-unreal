@@ -285,7 +285,12 @@ jobs:
             DDC_ARGS="-v /ue-ddc/ddc:/ue-shared-ddc:ro -e UE_SharedDataCachePath=/ue-shared-ddc"
           fi
 
-          chmod -R a+rwX "${WORK}"
+          # UBT 캐시 복원본(runner UID 1001)과 컨테이너 ue4(UID 1000) 소유자 일치
+          # (chmod 만으로는 비소유자의 SetLastWriteTime / utimensat 이 EPERM 으로 실패)
+          docker run --rm -u 0 \
+            -v "${WORK}:/workspace" \
+            "$IMAGE" \
+            bash -lc 'chown -R ue4:ue4 /workspace && chmod -R a+rwX /workspace'
           # shellcheck disable=SC2086
           docker run --rm \
             -v "${WORK}:/workspace" \

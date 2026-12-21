@@ -19,8 +19,9 @@ sequenceDiagram
     Plan->>Inject: ProjectVersion 주입(LABEL)
     Inject-->>Build: DefaultGame.ini 갱신
     Build->>Build: LFS·캐시 복원·컴파일·(선택) 테스트·패키징·캐시 갱신
+    Build->>Build: 최상위 폴더명 정규화 (Project-Target-Config-Tag)
     Build->>MinIO: 멀티파트 업로드
-    Build-->>GH: 태그·Release(다운로드 링크)
+    Build-->>GH: 태그·Release 발행 (제목=TAG)
     opt 개발판(dev)
       GH->>MinIO: keep_dev 초과 객체 삭제
       GH->>GH: 초과 Release·태그 삭제

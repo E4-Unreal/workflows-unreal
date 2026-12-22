@@ -233,6 +233,21 @@ jobs:
           docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
           docker pull "$IMAGE"
 
+      - name: 통과 키 재료 고정 (컨테이너 실행 전)
+        id: proof-input
+        env:
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+        run: |
+          set -euo pipefail
+          tree="$(git -C app rev-parse 'HEAD^{tree}')"
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+          workflow_sha="$(git -C .ue-workflows rev-parse HEAD)"
+          {
+            echo "tree=${tree}"
+            echo "image_id=${image_id}"
+            echo "workflow_sha=${workflow_sha}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Linux 컴파일 및 NullRHI 자동화 테스트 (PR 캐시 격리)
         env:
           IMAGE: ${{ needs.plan.outputs.linux_image }}
@@ -251,7 +266,7 @@ jobs:
           print(f"BUILD_CFG={shlex.quote(c['configuration'])}")
           print(f"RUN_TESTS={shlex.quote('true' if c['ci_run_tests'] else 'false')}")
           print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
-          print(f"USE_UBT={shlex.quote('true' if c['cache_ubt'] else 'false')}")
+          print(f"USE_UBT={shlex.quote('true' if c.get('cache_ubt_linux', c.get('cache_ubt', False)) else 'false')}")
           PY
           )"
 
@@ -317,10 +332,32 @@ jobs:
             '
 
       - name: 테스트 결과 판정 및 JUnit XML 변환
+        id: report
         if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
         env:
           CONFIG_JSON: ${{ needs.plan.outputs.config }}
         run: python3 .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml --summary "$GITHUB_STEP_SUMMARY" --platform Linux
+
+      - name: 테스트 통과 기록 저장
+        if: ${{ success() && fromJSON(needs.plan.outputs.config).ci_run_tests && steps.report.outcome == 'success' }}
+        continue-on-error: true # 기록 실패는 배포에서 다시 테스트할 뿐이라 검사 결과에 영향 없음
+        env:
+          REPO: ${{ github.repository }}
+          TREE: ${{ steps.proof-input.outputs.tree }}
+          IMAGE_ID: ${{ steps.proof-input.outputs.image_id }}
+          WORKFLOW_SHA: ${{ steps.proof-input.outputs.workflow_sha }}
+          TEST_FILTER: ${{ fromJSON(needs.plan.outputs.config).test_filter }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 .ue-workflows/scripts/ue_test_proof.py record \
+            --root /ue-ddc \
+            --repo "$REPO" \
+            --platform Linux \
+            --tree "$TREE" \
+            --image-id "$IMAGE_ID" \
+            --test-filter "$TEST_FILTER" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --run-url "$RUN_URL"
 
       - name: 테스트 리포트 업로드
         if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
@@ -390,20 +427,15 @@ jobs:
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
 
-      - name: Win64 에디터 빌드 및 NullRHI 자동화 테스트 (PR 캐시 격리)
+      - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
         shell: pwsh
         env:
           IMAGE: ${{ needs.plan.outputs.windows_image }}
           REGISTRY: ${{ inputs.registry }}
           REG_USER: ${{ secrets.UE_REGISTRY_USER }}
           REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
-          CONFIG_JSON: ${{ needs.plan.outputs.config }}
-          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          CLEAN_CACHE: ${{ inputs.clean_cache }}
         run: |
           $ErrorActionPreference = "Stop"
-          $cfg = $env:CONFIG_JSON | ConvertFrom-Json
           docker image inspect $env:IMAGE *> $null
           if ($LASTEXITCODE -ne 0) {
             $regHost = $env:REGISTRY.Split('/')[0]
@@ -413,6 +445,34 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - name: 통과 키 재료 고정 (컨테이너 실행 전)
+        id: proof-input
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tree = git -C app rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $imageId = docker image inspect --format '{{.Id}}' $env:IMAGE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $workflowSha = git -C .ue-workflows rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "tree=$tree", "image_id=$imageId", "workflow_sha=$workflowSha" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Win64 에디터 빌드 및 NullRHI 자동화 테스트 (PR 캐시 격리)
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = $env:CONFIG_JSON | ConvertFrom-Json
           $work = Join-Path $env:GITHUB_WORKSPACE "app"
           $projDir = Split-Path -Path ($cfg.uproject.Replace('/', '\')) -Parent
           $projRoot = if ($projDir) { Join-Path $work $projDir } else { $work }
@@ -433,7 +493,7 @@ jobs:
           $buildCfg = $cfg.configuration
           $cacheRoot = $cfg.windows_cache_root
           $ubtCache = Join-Path $cacheRoot "ubt\$env:REPO_NAME\$env:ENGINE_VER\win64-$buildCfg"
-          if ($cfg.cache_ubt -and $env:CLEAN_CACHE -ne "true" -and (Test-Path $ubtCache)) {
+          if ($cfg.cache_ubt_win64 -and $env:CLEAN_CACHE -ne "true" -and (Test-Path $ubtCache)) {
             Write-Host "UBT 증분 캐시 읽기 복사: $ubtCache"
             foreach ($sub in @("Intermediate\Build", "Binaries")) {
               $src = Join-Path $ubtCache $sub
@@ -465,21 +525,56 @@ jobs:
             "Write-Host 'ci.run_tests=false: 자동화 테스트 건너뜀'; exit 0"
           }
           $copyBcCmd = "`$bcDir = Join-Path `$env:APPDATA 'Unreal Engine\UnrealBuildTool'; New-Item -ItemType Directory -Force -Path `$bcDir | Out-Null; Copy-Item 'C:\workspace\.ue-ci-home\BuildConfiguration.xml' (Join-Path `$bcDir 'BuildConfiguration.xml') -Force"
-          $dockerArgs = @("run", "--rm", "-v", "${work}:C:\workspace") + $ddcMount + $ddcEnv + @(
+          $dockerArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-test", "-v", "${work}:C:\workspace") + $ddcMount + $ddcEnv + @(
             "-w", "C:\workspace",
             $env:IMAGE,
             "powershell", "-NoProfile", "-Command",
             "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $runTestsCmd"
           )
+          docker rm -f "$env:CONTAINER_BASE-test" *> $null
           & docker @dockerArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Win64 컨테이너 정리 (취소·실패로 남은 것)
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker rm -f "$env:CONTAINER_BASE-test" *> $null
+          # 이미 없거나 --rm 제거와 겹친 경우도 정상
+          $global:LASTEXITCODE = 0
+
       - name: 테스트 결과 판정 및 JUnit XML 변환
+        id: report
         if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
         shell: pwsh
         env:
           CONFIG_JSON: ${{ needs.plan.outputs.config }}
         run: uv run --script .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml --summary $env:GITHUB_STEP_SUMMARY --platform Win64
+
+      - name: 테스트 통과 기록 저장
+        if: ${{ success() && fromJSON(needs.plan.outputs.config).ci_run_tests && steps.report.outcome == 'success' }}
+        continue-on-error: true # 기록 실패는 배포에서 다시 테스트할 뿐이라 검사 결과에 영향 없음
+        shell: pwsh
+        env:
+          REPO: ${{ github.repository }}
+          TREE: ${{ steps.proof-input.outputs.tree }}
+          IMAGE_ID: ${{ steps.proof-input.outputs.image_id }}
+          WORKFLOW_SHA: ${{ steps.proof-input.outputs.workflow_sha }}
+          TEST_FILTER: ${{ fromJSON(needs.plan.outputs.config).test_filter }}
+          CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          uv run --script .ue-workflows/scripts/ue_test_proof.py record `
+            --root $env:CACHE_ROOT `
+            --repo $env:REPO `
+            --platform Win64 `
+            --tree $env:TREE `
+            --image-id $env:IMAGE_ID `
+            --test-filter $env:TEST_FILTER `
+            --workflow-sha $env:WORKFLOW_SHA `
+            --run-url $env:RUN_URL
 
       - name: 테스트 리포트 업로드
         if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}

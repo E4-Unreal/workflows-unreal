@@ -197,6 +197,45 @@ jobs:
           docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
           docker pull "$IMAGE"
 
+      - name: 통과 키 재료 고정 (컨테이너 실행 전)
+        id: proof-input
+        env:
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+        run: |
+          set -euo pipefail
+          tree="$(git -C app rev-parse 'HEAD^{tree}')"
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+          workflow_sha="$(git -C .ue-workflows rev-parse HEAD)"
+          {
+            echo "tree=${tree}"
+            echo "image_id=${image_id}"
+            echo "workflow_sha=${workflow_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: PR 테스트 통과 기록 조회
+        id: proof
+        if: ${{ fromJSON(needs.plan.outputs.config).release_run_tests }}
+        continue-on-error: true # 조회 실패는 기록 없음으로 보고 테스트 실행
+        env:
+          REPO: ${{ github.repository }}
+          TREE: ${{ steps.proof-input.outputs.tree }}
+          IMAGE_ID: ${{ steps.proof-input.outputs.image_id }}
+          WORKFLOW_SHA: ${{ steps.proof-input.outputs.workflow_sha }}
+          TEST_FILTER: ${{ fromJSON(needs.plan.outputs.config).test_filter }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+        run: |
+          python3 .ue-workflows/scripts/ue_test_proof.py check \
+            --root /ue-ddc \
+            --repo "$REPO" \
+            --platform Linux \
+            --tree "$TREE" \
+            --image-id "$IMAGE_ID" \
+            --test-filter "$TEST_FILTER" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --clean-cache "$CLEAN_CACHE" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
       - name: Linux 컴파일 · NullRHI 테스트 · 패키징
         id: build
         env:
@@ -206,6 +245,7 @@ jobs:
           LABEL: ${{ needs.plan.outputs.tag }}
           REPO_NAME: ${{ github.event.repository.name }}
           CLEAN_CACHE: ${{ inputs.clean_cache }}
+          PROOF_HIT: ${{ steps.proof.outputs.hit }}
           REF_NAME: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
@@ -220,9 +260,12 @@ jobs:
           print(f"BUILD_CFG={shlex.quote(c['configuration'])}")
           print(f"RUN_TESTS={shlex.quote('true' if c['release_run_tests'] else 'false')}")
           print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
-          print(f"USE_UBT={shlex.quote('true' if c['cache_ubt'] else 'false')}")
+          print(f"USE_UBT={shlex.quote('true' if c.get('cache_ubt_linux', c.get('cache_ubt', False)) else 'false')}")
           PY
           )"
+          if [ "$PROOF_HIT" = "true" ]; then
+            RUN_TESTS=false
+          fi
 
           WORK="${GITHUB_WORKSPACE}/app"
           mkdir -p "${WORK}/.ue-ci-home" "${WORK}/TestResults" "${WORK}/BuildArchive"
@@ -298,7 +341,7 @@ jobs:
                   -unattended -NullRHI -NoUI -nosplash -nopause -stdout \
                   -ReportExportPath=/workspace/TestResults
               else
-                echo "=== 2. release.run_tests=false: 자동화 테스트 건너뜀 ==="
+                echo "=== 2. 자동화 테스트 건너뜀 (PR 통과 기록 있음 또는 release.run_tests=false) ==="
               fi
             '
 
@@ -385,7 +428,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
       - name: 테스트 리포트 업로드
-        if: ${{ always() && fromJSON(needs.plan.outputs.config).release_run_tests }}
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).release_run_tests && steps.proof.outputs.hit != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: Unreal-Test-Report-Linux
@@ -450,24 +493,15 @@ jobs:
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
 
-      - name: Win64 컴파일 · NullRHI 테스트 · 패키징
-        id: build
+      - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
         shell: pwsh
         env:
           IMAGE: ${{ needs.plan.outputs.windows_image }}
           REGISTRY: ${{ inputs.registry }}
           REG_USER: ${{ secrets.UE_REGISTRY_USER }}
           REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
-          CONFIG_JSON: ${{ needs.plan.outputs.config }}
-          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
-          LABEL: ${{ needs.plan.outputs.tag }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          CLEAN_CACHE: ${{ inputs.clean_cache }}
-          REF_NAME: ${{ github.ref }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $cfg = $env:CONFIG_JSON | ConvertFrom-Json
           docker image inspect $env:IMAGE *> $null
           if ($LASTEXITCODE -ne 0) {
             $regHost = $env:REGISTRY.Split('/')[0]
@@ -477,6 +511,65 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - name: 통과 키 재료 고정 (컨테이너 실행 전)
+        id: proof-input
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tree = git -C app rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $imageId = docker image inspect --format '{{.Id}}' $env:IMAGE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $workflowSha = git -C .ue-workflows rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "tree=$tree", "image_id=$imageId", "workflow_sha=$workflowSha" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: PR 테스트 통과 기록 조회
+        id: proof
+        if: ${{ fromJSON(needs.plan.outputs.config).release_run_tests }}
+        continue-on-error: true # 조회 실패는 기록 없음으로 보고 테스트 실행
+        shell: pwsh
+        env:
+          REPO: ${{ github.repository }}
+          TREE: ${{ steps.proof-input.outputs.tree }}
+          IMAGE_ID: ${{ steps.proof-input.outputs.image_id }}
+          WORKFLOW_SHA: ${{ steps.proof-input.outputs.workflow_sha }}
+          TEST_FILTER: ${{ fromJSON(needs.plan.outputs.config).test_filter }}
+          CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+        run: |
+          uv run --script .ue-workflows/scripts/ue_test_proof.py check `
+            --root $env:CACHE_ROOT `
+            --repo $env:REPO `
+            --platform Win64 `
+            --tree $env:TREE `
+            --image-id $env:IMAGE_ID `
+            --test-filter $env:TEST_FILTER `
+            --workflow-sha $env:WORKFLOW_SHA `
+            --clean-cache $env:CLEAN_CACHE `
+            --github-output $env:GITHUB_OUTPUT `
+            --summary $env:GITHUB_STEP_SUMMARY
+
+      - name: Win64 컴파일 · NullRHI 테스트 · 패키징
+        id: build
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          PROOF_HIT: ${{ steps.proof.outputs.hit }}
+          REF_NAME: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = $env:CONFIG_JSON | ConvertFrom-Json
           $work = Join-Path $env:GITHUB_WORKSPACE "app"
           $uprojectWin = $cfg.uproject.Replace('/', '\')
           $projDir = Split-Path -Path $uprojectWin -Parent
@@ -502,7 +595,7 @@ jobs:
           $ubtCache = Join-Path $cacheRoot "ubt\$env:REPO_NAME\$env:ENGINE_VER\win64-$buildCfg"
           $ubtPrev = "${ubtCache}.prev"
           $ubtNew = "${ubtCache}.new"
-          if ($cfg.cache_ubt) {
+          if ($cfg.cache_ubt_win64) {
             if (-not (Test-Path $ubtCache) -and (Test-Path $ubtPrev)) {
               Write-Host "UBT 캐시 중단 복구: .prev -> 현재"
               Move-Item -Path $ubtPrev -Destination $ubtCache
@@ -536,21 +629,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host "=== 1. Win64 에디터 빌드 · NullRHI 자동화 테스트 ==="
-          $runTestsCmd = if ($cfg.release_run_tests) {
+          $runTests = $cfg.release_run_tests -and $env:PROOF_HIT -ne "true"
+          $runTestsCmd = if ($runTests) {
             "`$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoSound -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
           } else {
-            "Write-Host 'release.run_tests=false: 자동화 테스트 건너뜀'; exit 0"
+            "Write-Host '자동화 테스트 건너뜀 (PR 통과 기록 있음 또는 release.run_tests=false)'; exit 0"
           }
-          $testArgs = @("run", "--rm", "-v", "${work}:C:\workspace") + $ddcArgs + @(
+          $testArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-test", "-v", "${work}:C:\workspace") + $ddcArgs + @(
             "-w", "C:\workspace",
             $env:IMAGE,
             "powershell", "-NoProfile", "-Command",
             "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $runTestsCmd"
           )
+          docker rm -f "$env:CONTAINER_BASE-test" *> $null
           & docker @testArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          if ($cfg.release_run_tests) {
+          if ($runTests) {
             uv run --script .ue-workflows/scripts/ue_test_report.py `
               --index app/TestResults/index.json `
               --junit app/TestResults/junit.xml `
@@ -560,16 +655,17 @@ jobs:
           }
 
           Write-Host "=== 2. Win64 패키징 ==="
-          $pkgArgs = @("run", "--rm", "-v", "${work}:C:\workspace") + $ddcArgs + @(
+          $pkgArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-pkg", "-v", "${work}:C:\workspace") + $ddcArgs + @(
             "-w", "C:\workspace",
             $env:IMAGE,
             "powershell", "-NoProfile", "-Command",
             "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\RunUAT.bat' BuildCookRun -project='C:\workspace\$uprojectWin' -platform=Win64 -clientconfig='$buildCfg' -build -cook -stage -pak -iostore -compressed -prereqs -archive -archivedirectory='C:\workspace\BuildArchive' -nop4 -utf8output -installed -buildmachine; exit `$LASTEXITCODE"
           )
+          docker rm -f "$env:CONTAINER_BASE-pkg" *> $null
           & docker @pkgArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          if ($cfg.cache_ubt -and $env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH") {
+          if ($cfg.cache_ubt_win64 -and $env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH") {
             Write-Host "UBT 증분 캐시 안전 교체 시작: $ubtCache"
             New-Item -ItemType Directory -Force -Path $ubtNew | Out-Null
             foreach ($sub in @("Intermediate\Build", "Binaries")) {
@@ -607,6 +703,16 @@ jobs:
           Write-Host "Win64 아카이브 생성 완료: $archiveName (${sizeMb} MB)"
           "archive_file=$archivePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Win64 컨테이너 정리 (취소·실패로 남은 것)
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          foreach ($use in @("test", "pkg")) { docker rm -f "$env:CONTAINER_BASE-$use" *> $null }
+          # 이미 없거나 --rm 제거와 겹친 경우도 정상
+          $global:LASTEXITCODE = 0
+
       - name: Win64 아티팩트 멀티파트 업로드 (MinIO)
         id: upload
         shell: pwsh
@@ -630,7 +736,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 테스트 리포트 업로드
-        if: ${{ always() && fromJSON(needs.plan.outputs.config).release_run_tests }}
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).release_run_tests && steps.proof.outputs.hit != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: Unreal-Test-Report-Win64

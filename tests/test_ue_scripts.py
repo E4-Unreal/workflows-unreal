@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from argparse import Namespace
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,8 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
         ({"uproject": "A.uproject", "unknown": 1}, "허용되지 않은 키"),
         ({"uproject": "A.uproject", "ci": {"targets": ["Mac"]}}, "허용되지 않은 타겟"),
         ({"uproject": "A.uproject", "ci": {"run_tests": "no"}}, "ci.run_tests"),
+        ({"uproject": "A.uproject", "ci": {"skip_markers": "x"}}, "ci.skip_markers"),
+        ({"uproject": "A.uproject", "ci": {"skip_markers": [""]}}, "ci.skip_markers"),
         ({"uproject": "A.uproject", "release": {"run_tests": 1}}, "release.run_tests"),
         ({"uproject": "A.uproject", "release": {"keep_dev": 0}}, "양의 정수"),
         (
@@ -376,6 +379,71 @@ def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:
     )
     assert rc_zero == 1
     assert "0건" in summary_md.read_text(encoding="utf-8")
+
+
+def _report_item(name: str, state: str, *events: tuple[str, str]) -> dict[str, Any]:
+    entries = [{"event": {"type": kind, "message": text}} for kind, text in events]
+    return {"fullTestPath": name, "testDisplayName": name, "state": state, "entries": entries}
+
+
+SKIP_REPORT = [
+    _report_item("P.Pass", "Success", ("Info", "값 1")),
+    _report_item("P.NoGpu", "Success", ("Info", "준비"), ("Info", "건너뜀(GPU 없음): 어댑터 없음")),
+    _report_item("P.Long", "Success", ("Info", "건너뜀(긴 실행): 짧은 판만 실행")),
+    _report_item("P.Middle", "Success", ("Info", "참고: 건너뜀(GPU 없음) 문구가 중간")),
+    _report_item("P.Warn", "Success", ("Warning", "건너뜀(GPU 없음)")),
+    _report_item("P.Fail", "Fail", ("Info", "건너뜀(GPU 없음)"), ("Error", "boom")),
+]
+
+
+def _run_report(
+    tmp_path: Path, tests: list[dict[str, Any]], *extra: str
+) -> tuple[int, ET.Element, str]:
+    idx, junit, md = tmp_path / "index.json", tmp_path / "junit.xml", tmp_path / "summary.md"
+    idx.write_text(json.dumps({"tests": tests}), encoding="utf-8")
+    rc = ue_test_report.main(
+        ["--index", str(idx), "--junit", str(junit), "--summary", str(md), *extra]
+    )
+    return rc, ET.parse(junit).getroot()[0], md.read_text(encoding="utf-8")
+
+
+def test_ue_test_report_counts_skip_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CONFIG_JSON", json.dumps({"skip_markers": ["건너뜀(GPU 없음)"]}))
+    rc, suite, md = _run_report(tmp_path, SKIP_REPORT)
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["skipped"] == 1
+    assert (suite.get("tests"), suite.get("failures"), suite.get("skipped")) == ("6", "1", "1")
+    assert [tc.get("name") for tc in suite if tc.find("skipped") is not None] == ["P.NoGpu"]
+    assert [tc.get("name") for tc in suite if tc.find("failure") is not None] == ["P.Fail"]
+    assert "| 성공 | 4 |" in md
+    assert "| 건너뜀 | 1 |" in md
+    assert "- `P.NoGpu` — `건너뜀(GPU 없음): 어댑터 없음`" in md
+
+
+def test_ue_test_report_zero_skips_still_reported(tmp_path: Path) -> None:
+    config = json.dumps({"skip_markers": ["건너뜀(GPU 없음)"]})
+    rc, suite, md = _run_report(tmp_path, SKIP_REPORT[:1], "--config-json", config)
+    assert rc == 0
+    assert suite.get("skipped") == "0"
+    assert "| 건너뜀 | 0 |" in md
+
+
+@pytest.mark.parametrize("config", ["", "{}", '{"skip_markers": []}'])
+def test_ue_test_report_without_markers_unchanged(tmp_path: Path, config: str) -> None:
+    rc, suite, md = _run_report(tmp_path, SKIP_REPORT[:5], "--config-json", config)
+    assert rc == 0
+    assert suite.get("skipped") is None
+    assert suite.find(".//skipped") is None
+    assert "| 성공 | 5 |" in md
+    assert "건너뜀" not in md
+
+
+def test_ue_config_skip_markers() -> None:
+    assert ue_config.parse_config({"uproject": "A.uproject"})["skip_markers"] == []
+    raw = {"uproject": "A.uproject", "ci": {"skip_markers": ["건너뜀(GPU 없음)"]}}
+    assert ue_config.parse_config(raw)["skip_markers"] == ["건너뜀(GPU 없음)"]
 
 
 def test_ue_artifacts_prune_numeric_order_and_protection() -> None:

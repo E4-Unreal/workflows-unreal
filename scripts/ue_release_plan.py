@@ -14,6 +14,10 @@ from pathlib import Path
 
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 LABEL_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+)-g[0-9a-f]+")
+# 정식판 vX.Y.Z, 개발판 vX.Y.Z.devN-g<sha> 및 옛 개발판 접두사(dev-·없음)
+RELEASED_TAG_RE = re.compile(
+    r"v[0-9]+\.[0-9]+\.[0-9]+|(?:dev-|v)?[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+-g[0-9a-f]+"
+)
 ENV_KEYS = (
     "EVENT",
     "REF",
@@ -68,6 +72,7 @@ def decide(
     tags: set[str],
     *,
     workflows_differ: bool = False,
+    docs_only: bool = False,
 ) -> dict[str, str]:
     """시작 조건과 판 정보로 실행 모드 결정."""
     ref = env["REF"]
@@ -94,6 +99,8 @@ def decide(
             return _result("none", "정식 태그 커밋 개발판 생략")
         if not dev_match:
             raise PlanError(f"개발판 표기 검증 실패: {label}")
+        if docs_only:
+            return _result("none", "마지막 릴리스 이후 문서·워크플로만 변경, 개발판 생략")
         return _result(
             "dev",
             "기본 브랜치 push 개발판",
@@ -178,6 +185,46 @@ def _workflows_differ(repo: Path, default_branch: str, sha: str) -> bool:
     return bool(diff.stdout.strip())
 
 
+def _is_docs_path(path: str) -> bool:
+    return path.startswith(("docs/", ".github/workflows/")) or path.endswith(".md")
+
+
+def _git_stdout(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    ).stdout
+
+
+def _docs_only(repo: Path, sha: str) -> bool:
+    """가장 가까운 조상 릴리스 태그 이후 변경의 문서·워크플로 한정 여부.
+
+    판단 불가(태그 없음·git 실패)와 변경 0개(배포된 커밋 재실행)는 배포 쪽인 False.
+    """
+    try:
+        merged = _git_stdout(repo, "tag", "--merged", sha).splitlines()
+        tags = [tag for tag in merged if RELEASED_TAG_RE.fullmatch(tag)]
+        if not tags:
+            return False
+        nearest = min(
+            tags,
+            key=lambda tag: int(_git_stdout(repo, "rev-list", "--count", f"refs/tags/{tag}..{sha}")),
+        )
+        # --no-renames: 코드가 docs/ 로 옮겨진 경우 원래 경로 삭제도 포함
+        diff = _git_stdout(
+            repo, "diff", "--no-renames", "--name-only", "-z", f"refs/tags/{nearest}", sha
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"::warning title=ue_release_plan::변경 파일 비교 실패, 배포 진행: {exc}", file=sys.stderr)
+        return False
+    paths = [path for path in diff.split("\0") if path]
+    return bool(paths) and all(_is_docs_path(path) for path in paths)
+
+
 def format_summary(plan: Mapping[str, str], env: Mapping[str, str], workflows_differ: bool) -> str:
     """GitHub Step Summary 마크다운 생성."""
     titles = {
@@ -229,7 +276,8 @@ def main(argv: list[str] | None = None) -> int:
             if env["EVENT"] == "workflow_dispatch"
             else False
         )
-        plan = decide(env, tags, workflows_differ=wf_diff)
+        docs_only = env["EVENT"] == "push" and _docs_only(args.repo, env["SHA"])
+        plan = decide(env, tags, workflows_differ=wf_diff, docs_only=docs_only)
     except (PlanError, subprocess.CalledProcessError) as exc:
         print(f"::error title=ue_release_plan::{exc}", file=sys.stderr)
         return 1

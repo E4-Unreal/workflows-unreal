@@ -222,7 +222,6 @@ def render_ue_toml(
         "[engine]\n"
         'linux_variant = "dev-slim"\n'
         'windows_variant = "dev-minimal"\n'
-        "max_parallel_actions = 4\n"
         "\n"
         "[cache]\n"
         "enabled = true\n"

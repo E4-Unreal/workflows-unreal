@@ -219,7 +219,6 @@ jobs:
           print(f"TEST_FILTER={shlex.quote(c['test_filter'])}")
           print(f"BUILD_CFG={shlex.quote(c['configuration'])}")
           print(f"RUN_TESTS={shlex.quote('true' if c['release_run_tests'] else 'false')}")
-          print(f"MAX_PARALLEL={shlex.quote(str(c['max_parallel_actions']))}")
           print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
           print(f"USE_UBT={shlex.quote('true' if c['cache_ubt'] else 'false')}")
           PY
@@ -231,7 +230,6 @@ jobs:
           <?xml version="1.0" encoding="utf-8" ?>
           <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
             <ParallelExecutor>
-              <MaxProcessorCount>${MAX_PARALLEL}</MaxProcessorCount>
               <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
             </ParallelExecutor>
           </Configuration>
@@ -259,6 +257,11 @@ jobs:
           if [ "$USE_DDC" = "true" ] && [ -d /ue-ddc ]; then
             mkdir -p /ue-ddc/ddc
             DDC_ARGS="-v /ue-ddc/ddc:/ue-ddc -e UE_LocalDataCachePath=/ue-ddc"
+            # 러너(UID 1001)가 만든 폴더는 컨테이너 ue4(UID 1000)의 쓰기 불가로 DDC 가 비는 원인
+            docker run --rm -u 0 \
+              -v /ue-ddc/ddc:/ue-ddc \
+              "$IMAGE" \
+              bash -lc '[ "$(stat -c %U /ue-ddc)" = ue4 ] || chown -R ue4:ue4 /ue-ddc'
           fi
 
           python3 .ue-workflows/scripts/ue_inject_version.py \
@@ -486,12 +489,10 @@ jobs:
           $bcDirHost = Join-Path $work ".ue-ci-home"
           New-Item -ItemType Directory -Force -Path "$work\TestResults", "$work\BuildArchive", $bcDirHost | Out-Null
 
-          $maxParallel = $cfg.max_parallel_actions
           @"
           <?xml version="1.0" encoding="utf-8" ?>
           <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
             <ParallelExecutor>
-              <MaxProcessorCount>$maxParallel</MaxProcessorCount>
               <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
             </ParallelExecutor>
           </Configuration>

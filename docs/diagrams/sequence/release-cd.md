@@ -9,17 +9,25 @@ sequenceDiagram
   participant Plan as plan
   participant Inject as ue_inject_version
   participant Build as build-test-package
+  participant Proof as 통과 기록
   participant MinIO as NAS MinIO
   participant GH as GitHub Release
 
   Trigger->>Plan: 판·모드 결정
   alt dry_run=true
     Plan-->>Trigger: 다음 판 요약 출력
+  else 문서·워크플로만 변경
+      Plan-->>Trigger: 개발판 생략
   else 개발판 또는 정식판
+      Build->>Proof: 통과 키 조회
+      Proof-->>Build: 있음 / 없음
     Plan->>Inject: ProjectVersion 주입(LABEL)
     Inject-->>Build: DefaultGame.ini 갱신
-    Build->>Build: LFS·캐시 복원·컴파일·(선택) 테스트·패키징·캐시 갱신
-    Build->>Build: 최상위 폴더명 정규화 (Project-Target-Config-Tag)
+    Build->>Build: 에디터 컴파일
+      opt 통과 기록 없음
+        Build->>Build: NullRHI 테스트
+      end
+    Build->>Build: 패키징·폴더명 정규화
     Build->>MinIO: 멀티파트 업로드
     Build-->>GH: 태그·Release 발행 (제목=TAG)
     opt 개발판(dev)

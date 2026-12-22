@@ -75,6 +75,13 @@ def _require_targets(value: Any, field: str) -> list[str]:
     return seen
 
 
+def _ubt_targets(value: Any) -> list[str]:
+    """UBT 캐시를 켤 타겟. 불리언은 모든 타겟에 같은 값."""
+    if isinstance(value, bool):
+        return list(ALLOWED_TARGETS) if value else []
+    return _require_targets(value, "cache.ubt")
+
+
 def _require_str_list(value: Any, field: str) -> list[str]:
     if not isinstance(value, list):
         raise ConfigError(f"{field} 검증 실패: 문자열 배열 필요")
@@ -138,7 +145,9 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
 
     cache_enabled = _require_bool(cache.get("enabled", True), "cache.enabled")
     cache_ddc = _require_bool(cache.get("ddc", True), "cache.ddc")
-    cache_ubt = _require_bool(cache.get("ubt", True), "cache.ubt")
+    ubt_targets = _ubt_targets(cache.get("ubt", True))
+    cache_ubt_linux = cache_enabled and "Linux" in ubt_targets
+    cache_ubt_win64 = cache_enabled and "Win64" in ubt_targets
     windows_cache_root = _require_str(
         cache.get("windows_cache_root", r"D:\ue-cache"), "cache.windows_cache_root"
     )
@@ -164,7 +173,10 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "windows_variant": windows_variant,
         "cache_enabled": cache_enabled,
         "cache_ddc": cache_ddc and cache_enabled,
-        "cache_ubt": cache_ubt and cache_enabled,
+        "cache_ubt_linux": cache_ubt_linux,
+        "cache_ubt_win64": cache_ubt_win64,
+        # v1 이동 순간 옛 워크플로 YAML 이 새 파서를 받을 때용
+        "cache_ubt": cache_ubt_linux and cache_ubt_win64,
         "windows_cache_root": windows_cache_root,
         "runner_light": runner_light,
         "runner_linux": runner_linux,

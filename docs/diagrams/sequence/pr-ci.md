@@ -11,14 +11,16 @@ sequenceDiagram
   participant Plan as plan
   participant Test as test-linux / win64
   participant Merge as pr-merge
+  participant Proof as 통과 기록
 
   Dev->>PR: PR 생성·수정
   PR->>Prep: 제목·Draft 검증
   Prep-->>PR: base_sha, head_sha
   PR->>Plan: 병합·ue.toml 검증
   Plan-->>PR: 설정·이미지 태그
-  PR->>Test: base+head 머지·LFS·서브모듈·UBT 캐시 복원
-  Test->>Test: 컴파일·(선택) NullRHI 테스트·Step Summary
+  PR->>Test: base+head 머지·LFS·서브모듈
+  Test->>Test: 컴파일·NullRHI 테스트
+    Test->>Proof: 통과 키 저장
   Test-->>PR: JUnit 리포트·요약
   PR->>Merge: App 토큰 squash 병합
   alt main 먼저 이동

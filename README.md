@@ -18,6 +18,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드 결정 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
+| `scripts/ue_test_proof.py` | PR 테스트 통과 기록 저장(`record`)·배포 전 조회(`check`) |
 | `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·개발판 정리 |
 | `scripts/ue_create_tag.sh` | 정식 Release 직전 주석 태그 `vX.Y.Z` 생성 |
 
@@ -47,7 +48,7 @@ windows_variant = "dev-minimal"
 [cache]
 enabled = true
 ddc = true
-ubt = true
+ubt = true  # true·false 또는 켤 타겟 배열(예: ["Linux"])
 windows_cache_root = "D:\\ue-cache"
 
 [runners]
@@ -75,6 +76,9 @@ python3 scripts/ue_init_repo.py \
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
 - **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
+- **UBT 캐시 OS 별 설정**: `[cache] ubt` 는 `true`(모두)·`false`(모두 끔) 외에 타겟 배열을 받습니다. 캐시 복사가 컴파일 단축보다 오래 걸리는 OS 만 끌 때 씁니다(예: Win64 를 빼고 `["Linux"]`).
+- **Win64 PR 검사**: `[ci] targets` 에 `"Win64"` 를 넣으면 PR 에서 Linux 와 나란히 Win64 에디터 빌드·NullRHI 테스트를 돌리고, 둘 다 통과해야 병합합니다. Windows 러너가 한 대라 새 프로젝트 기본값은 `["Linux"]` 입니다.
+- **배포 테스트 생략**: PR 테스트가 통과하면 OS 별로 러너 로컬 캐시(`/ue-ddc/proof/`, `<windows_cache_root>\proof\`)에 기록을 남깁니다. 배포 때 소스 트리·UE 이미지·`test_filter`·공용 워크플로 커밋이 모두 같은 기록이 있으면 자동화 테스트만 건너뛰고 원래 PR 실행 주소를 요약에 남깁니다(에디터 컴파일·패키징은 그대로). 기록이 없거나 30일이 지났거나 `clean_cache = true` 면 배포에서 테스트합니다. 기록은 러너 노드별이라 PR 과 배포가 다른 노드에서 돌면 다시 테스트합니다.
 - **개발판 생략**: 기본 브랜치 push 에서 가장 가까운 조상 릴리스 태그(정식판·개발판) 이후 바뀐 파일이 모두 `docs/`, `.github/workflows/`, `*.md`(모든 폴더) 이면 개발판을 만들지 않습니다. 기준 태그가 없거나 비교에 실패하면 배포하며, 정식판·수동 실행·이미 배포된 커밋의 재실행에는 적용하지 않습니다. 테스트나 패키지가 `.md` 파일을 읽는 프로젝트라면 그 변경만으로는 개발판이 나오지 않는 점에 주의합니다.
 - **컴파일 병렬도**: UBT 가 코어 수와 액션당 메모리(2 GB)로 정합니다. 예전 `engine.max_parallel_actions` 는 효과가 없어 더 쓰지 않으며, 기존 `ue.toml` 에 남아 있어도 오류는 나지 않습니다.
 - **Git LFS & 비공개 서브모듈**: `lfs = true`(기본값)로 체크아웃하며, `SUBMODULES_TOKEN` 선택 시크릿을 주면 비공개 플러그인 서브모듈까지 체크아웃한 뒤 컨테이너 실행 전 자격증명 헤더를 제거합니다.

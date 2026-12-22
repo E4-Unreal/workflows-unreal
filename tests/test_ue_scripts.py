@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from argparse import Namespace
 from pathlib import Path
@@ -20,6 +22,7 @@ import ue_config
 import ue_init_repo
 import ue_inject_version
 import ue_release_plan
+import ue_test_proof
 import ue_test_report
 
 
@@ -123,6 +126,9 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
         ({"uproject": "A.uproject", "ci": {"run_tests": "no"}}, "ci.run_tests"),
         ({"uproject": "A.uproject", "ci": {"skip_markers": "x"}}, "ci.skip_markers"),
         ({"uproject": "A.uproject", "ci": {"skip_markers": [""]}}, "ci.skip_markers"),
+        ({"uproject": "A.uproject", "cache": {"ubt": []}}, "cache.ubt"),
+        ({"uproject": "A.uproject", "cache": {"ubt": ["Mac"]}}, "cache.ubt"),
+        ({"uproject": "A.uproject", "cache": {"ubt": "Linux"}}, "cache.ubt"),
         ({"uproject": "A.uproject", "release": {"run_tests": 1}}, "release.run_tests"),
         ({"uproject": "A.uproject", "release": {"keep_dev": 0}}, "양의 정수"),
         (
@@ -444,6 +450,167 @@ def test_ue_config_skip_markers() -> None:
     assert ue_config.parse_config({"uproject": "A.uproject"})["skip_markers"] == []
     raw = {"uproject": "A.uproject", "ci": {"skip_markers": ["건너뜀(GPU 없음)"]}}
     assert ue_config.parse_config(raw)["skip_markers"] == ["건너뜀(GPU 없음)"]
+
+
+@pytest.mark.parametrize(
+    "cache,linux,win64,legacy",
+    [
+        ({}, True, True, True),
+        ({"ubt": True}, True, True, True),
+        ({"ubt": False}, False, False, False),
+        ({"ubt": ["Linux"]}, True, False, False),
+        ({"ubt": ["Win64"]}, False, True, False),
+        ({"ubt": ["Win64", "Linux"]}, True, True, True),
+        ({"enabled": False, "ubt": ["Linux"]}, False, False, False),
+    ],
+)
+def test_ue_config_ubt_per_target(
+    cache: dict[str, Any], linux: bool, win64: bool, legacy: bool
+) -> None:
+    cfg = ue_config.parse_config({"uproject": "A.uproject", "cache": cache})
+    assert (cfg["cache_ubt_linux"], cfg["cache_ubt_win64"]) == (linux, win64)
+    assert cfg["cache_ubt"] is legacy
+
+
+PROOF_KEY = {
+    "platform": "Linux",
+    "tree": "a" * 40,
+    "image-id": "sha256:" + "b" * 64,
+    "test-filter": "MyGame.",
+    "workflow-sha": "c" * 40,
+}
+PROOF_URL = "https://github.com/E4-Unreal/game/actions/runs/1"
+
+
+def _proof(command: str, root: Path, *extra: str, repo: str = "E4-Unreal/game", **key: str) -> int:
+    fields = PROOF_KEY | {name.replace("_", "-"): value for name, value in key.items()}
+    args = [f"--{name}={value}" for name, value in fields.items()]
+    return ue_test_proof.main([command, "--root", str(root), "--repo", repo, *args, *extra])
+
+
+def _record(root: Path, **key: str) -> int:
+    return _proof("record", root, "--run-url", PROOF_URL, **key)
+
+
+def _hit(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    *extra: str,
+    repo: str = "E4-Unreal/game",
+    **key: str,
+) -> bool:
+    capsys.readouterr()
+    assert _proof("check", root, *extra, repo=repo, **key) == 0
+    return json.loads(capsys.readouterr().out)["hit"]
+
+
+def _proof_file(root: Path) -> Path:
+    (found,) = (p for p in root.rglob("*") if p.is_file())
+    return found
+
+
+def test_ue_test_proof_record_then_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _hit(tmp_path, capsys) is False
+    assert _record(tmp_path) == 0
+    assert _proof_file(tmp_path).parent == tmp_path / "proof" / "E4-Unreal" / "game"
+
+    out, md = tmp_path / "out.txt", tmp_path / "summary.md"
+    assert _hit(tmp_path, capsys, "--github-output", str(out), "--summary", str(md)) is True
+    assert out.read_text(encoding="utf-8").splitlines() == ["hit=true", f"run_url={PROOF_URL}"]
+    assert PROOF_URL in md.read_text(encoding="utf-8")
+
+
+def test_ue_test_proof_miss_outputs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out, md = tmp_path / "out.txt", tmp_path / "summary.md"
+    assert _hit(tmp_path, capsys, "--github-output", str(out), "--summary", str(md)) is False
+    assert out.read_text(encoding="utf-8").splitlines() == ["hit=false", "run_url="]
+    assert not md.exists()
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"platform": "Win64"},
+        {"tree": "d" * 40},
+        {"image_id": "sha256:" + "d" * 64},
+        {"test_filter": "Other."},
+        {"workflow_sha": "d" * 40},
+        {"repo": "E4-Unreal/other"},
+    ],
+)
+def test_ue_test_proof_any_key_change_misses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], changed: dict[str, str]
+) -> None:
+    assert _record(tmp_path) == 0
+    assert _hit(tmp_path, capsys, **changed) is False
+
+
+def test_ue_test_proof_clean_cache_ignores_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _record(tmp_path) == 0
+    assert _hit(tmp_path, capsys, "--clean-cache", "true") is False
+    assert _hit(tmp_path, capsys, "--clean-cache", "false") is True
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"\xff\xfe",
+        b"not a url\n",
+        b"https://a.b/c\nhttps://d.e/f\n",
+        b"https://a.b/) [x](y\n",
+    ],
+)
+def test_ue_test_proof_corrupt_record_misses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], content: bytes
+) -> None:
+    assert _record(tmp_path) == 0
+    _proof_file(tmp_path).write_bytes(content)
+    assert _hit(tmp_path, capsys) is False
+
+
+def test_ue_test_proof_expiry_and_cleanup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _record(tmp_path) == 0
+    old = _proof_file(tmp_path)
+    day = 24 * 3600
+    os.utime(old, (time.time() - 29 * day,) * 2)
+    assert _hit(tmp_path, capsys) is True
+    os.utime(old, (time.time() - 31 * day,) * 2)
+    assert _hit(tmp_path, capsys) is False
+
+    assert _record(tmp_path, tree="e" * 40) == 0
+    assert not old.exists()
+    assert _hit(tmp_path, capsys, tree="e" * 40) is True
+
+
+def test_ue_test_proof_record_failure_is_only_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing"
+    assert _record(missing) == 0
+    assert not missing.exists()
+    assert "::warning" in capsys.readouterr().err
+
+    (tmp_path / "proof").write_text("폴더 자리를 막은 파일", encoding="utf-8")
+    assert _record(tmp_path) == 0
+    assert "::warning" in capsys.readouterr().err
+    assert _hit(tmp_path, capsys) is False
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"tree": ""}, {"image_id": ""}, {"workflow_sha": "v1"}, {"repo": "../x"}, {"repo": "a/.."}],
+)
+def test_ue_test_proof_rejects_bad_input(tmp_path: Path, bad: dict[str, str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _proof("check", tmp_path, **bad)
+    assert exc.value.code == 2
 
 
 def test_ue_artifacts_prune_numeric_order_and_protection() -> None:

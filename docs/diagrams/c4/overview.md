@@ -15,9 +15,10 @@ flowchart TB
     rel["<b>ue-release.yml</b><br/>[Container: Actions]<br/>테스트·패키징·릴리스"]
     prune["<b>ue-prune-dev.yml</b><br/>[Container: Actions]<br/>개발판 수동 정리"]
     scripts["<b>보조 스크립트</b><br/>[Container: Python]<br/>설정·계획·리포트·S3"]
+    proof["<b>ue_test_proof.py</b><br/>[Container: Python CLI]<br/>통과 기록·조회"]
     init["<b>ue_init_repo.py</b><br/>[Container: Python CLI]<br/>새 프로젝트 초기 도입"]
   end
-  cache[("<b>러너 로컬 캐시</b><br/>[Container: Disk]<br/>DDC·UBT·Docker")]
+  cache[("<b>러너 로컬 캐시</b><br/>[Container: Disk]<br/>DDC·UBT·통과 기록")]
   e4act["<b>E4-Actions</b><br/>[External System]<br/>version·pr-ops"]
   reg[("<b>내부 레지스트리</b><br/>[External System]<br/>UE 이미지")]
   minio[("<b>NAS MinIO</b><br/>[External System]<br/>대용량 아티팩트 S3")]
@@ -33,6 +34,9 @@ flowchart TB
   entry -.->|"수동 호출 [dispatch]"| prune
   ci -->|실행| scripts
   rel -->|실행| scripts
+  ci -->|통과 기록| proof
+  rel -->|통과 조회| proof
+  proof -->|"읽기·쓰기 [파일]"| cache
   prune -->|실행| scripts
   prune -->|설정 읽기| cfg
   ci -->|"마운트 [DDC·UBT]"| cache

@@ -318,6 +318,8 @@ jobs:
 
       - name: 테스트 결과 판정 및 JUnit XML 변환
         if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
         run: python3 .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml --summary "$GITHUB_STEP_SUMMARY" --platform Linux
 
       - name: 테스트 리포트 업로드
@@ -475,6 +477,8 @@ jobs:
       - name: 테스트 결과 판정 및 JUnit XML 변환
         if: ${{ always() && fromJSON(needs.plan.outputs.config).ci_run_tests }}
         shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
         run: uv run --script .ue-workflows/scripts/ue_test_report.py --index app/TestResults/index.json --junit app/TestResults/junit.xml --summary $env:GITHUB_STEP_SUMMARY --platform Win64
 
       - name: 테스트 리포트 업로드

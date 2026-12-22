@@ -17,7 +17,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_init_repo.py` | 새 언리얼 프로젝트 초기 도입 파일(`ue.toml`, 호출 워크플로, `actionlint.yaml`) 생성 및 변수/시크릿 진단 |
 | `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드 결정 |
-| `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 |
+| `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
 | `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·개발판 정리 |
 | `scripts/ue_create_tag.sh` | 정식 Release 직전 주석 태그 `vX.Y.Z` 생성 |
 
@@ -31,6 +31,7 @@ lfs = true
 [ci]
 targets = ["Linux"]
 run_tests = true
+skip_markers = ["건너뜀(GPU 없음)"]  # 선택. 이 문구로 시작하는 Info 를 남긴 성공 테스트를 건너뜀으로 집계
 
 [release]
 targets = ["Win64", "Linux"]

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,41 @@ def _utf8_streams() -> None:
         sys.stderr.reconfigure(encoding="utf-8")
 
 
-def convert_report(index_path: Path, junit_path: Path) -> dict[str, Any]:
-    """UE index.json 파싱, JUnit XML 저장 및 요약 반환."""
+def _entry_event(entry: dict[str, Any]) -> tuple[str, str]:
+    """리포트 항목의 (종류, 문구). 키 대소문자 두 형식 허용."""
+    event = entry.get("event") or entry.get("Event") or {}
+    kind = event.get("type") or event.get("Type") or ""
+    return str(kind), str(event.get("message") or event.get("Message") or "")
+
+
+def _skip_reason(entries: list[dict[str, Any]], markers: Sequence[str]) -> str | None:
+    """건너뜀 표시로 시작하는 첫 Info 문구. 없으면 None."""
+    if not markers:
+        return None
+    for kind, message in map(_entry_event, entries):
+        if kind == "Info" and message.startswith(tuple(markers)):
+            return message
+    return None
+
+
+def parse_skip_markers(config_json: str) -> list[str]:
+    """ue_config.py 출력 JSON 의 skip_markers. 빈 문자열이나 키 없음은 빈 목록."""
+    if not config_json.strip():
+        return []
+    config = json.loads(config_json)
+    markers = config.get("skip_markers", []) if isinstance(config, dict) else None
+    if not isinstance(markers, list) or not all(isinstance(m, str) and m for m in markers):
+        raise ValueError("설정 JSON 검증 실패: skip_markers 는 빈 값 없는 문자열 배열 필요")
+    return markers
+
+
+def convert_report(
+    index_path: Path, junit_path: Path, skip_markers: Sequence[str] = ()
+) -> dict[str, Any]:
+    """UE index.json 파싱, JUnit XML 저장 및 요약 반환.
+
+    skip_markers 로 시작하는 Info 항목이 있는 성공 테스트는 건너뜀으로 집계.
+    """
     if not index_path.is_file():
         raise FileNotFoundError(f"테스트 리포트 조회 실패: {index_path} 없음")
 
@@ -31,6 +66,7 @@ def convert_report(index_path: Path, junit_path: Path) -> dict[str, Any]:
     root = ET.Element("testsuites")
     suite = ET.SubElement(root, "testsuite", name="UnrealAutomationTests", tests=str(len(tests)))
     failed: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
 
     for item in tests:
         name = (
@@ -43,16 +79,14 @@ def convert_report(index_path: Path, junit_path: Path) -> dict[str, Any]:
         dur = str(item.get("duration") or item.get("Duration") or 0)
         state = item.get("state") or item.get("State") or "Unknown"
         tc = ET.SubElement(suite, "testcase", name=name, classname=cls, time=dur)
-        if state != "Success":
-            entries = item.get("entries") or item.get("Entries") or []
-            msgs = [
-                (
-                    entry.get("event", entry.get("Event", {})).get("message")
-                    or entry.get("event", entry.get("Event", {})).get("Message")
-                    or ""
-                )
-                for entry in entries
-            ]
+        entries = item.get("entries") or item.get("Entries") or []
+        if state == "Success":
+            reason = _skip_reason(entries, skip_markers)
+            if reason is not None:
+                ET.SubElement(tc, "skipped", message=reason)
+                skipped.append({"name": name, "message": reason})
+        else:
+            msgs = [_entry_event(entry)[1] for entry in entries]
             fail_el = ET.SubElement(tc, "failure", message=f"state={state}")
             joined_msgs = "\n".join(msg for msg in msgs if msg)
             fail_el.text = joined_msgs
@@ -65,18 +99,24 @@ def convert_report(index_path: Path, junit_path: Path) -> dict[str, Any]:
             )
 
     suite.set("failures", str(len(failed)))
+    if skip_markers:
+        suite.set("skipped", str(len(skipped)))
     junit_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = junit_path.with_suffix(".xml.tmp")
     ET.ElementTree(root).write(tmp_path, encoding="utf-8", xml_declaration=True)
     tmp_path.replace(junit_path)
 
-    return {
+    summary: dict[str, Any] = {
         "ok": len(failed) == 0,
         "total": len(tests),
         "failed": len(failed),
         "failures": failed,
         "junit": str(junit_path),
     }
+    if skip_markers:
+        summary["skipped"] = len(skipped)
+        summary["skips"] = skipped
+    return summary
 
 
 def format_summary(summary: dict[str, Any], platform: str = "") -> str:
@@ -84,7 +124,8 @@ def format_summary(summary: dict[str, Any], platform: str = "") -> str:
     title = f"### UE 자동화 테스트 결과 ({platform})" if platform else "### UE 자동화 테스트 결과"
     total = int(summary["total"])
     failed_count = int(summary["failed"])
-    passed_count = max(0, total - failed_count)
+    skipped_count = int(summary.get("skipped", 0))
+    passed_count = max(0, total - failed_count - skipped_count)
     lines = [
         title,
         "",
@@ -94,6 +135,8 @@ def format_summary(summary: dict[str, Any], platform: str = "") -> str:
         f"| 성공 | {passed_count} |",
         f"| 실패 | {failed_count} |",
     ]
+    if "skipped" in summary:
+        lines.append(f"| 건너뜀 | {skipped_count} |")
     failures: list[dict[str, str]] = list(summary.get("failures") or [])
     if failures:
         lines.extend(["", "#### 실패 목록", ""])
@@ -103,6 +146,13 @@ def format_summary(summary: dict[str, Any], platform: str = "") -> str:
             lines.append(f"- `{item['name']}` ({item['state']}){suffix}")
         if len(failures) > 20:
             lines.append(f"- ... 외 {len(failures) - 20}건")
+    skips: list[dict[str, str]] = list(summary.get("skips") or [])
+    if skips:
+        lines.extend(["", "<details><summary>건너뜀 목록</summary>", ""])
+        for item in skips:
+            reason = item["message"].replace("`", "'").splitlines()[0]
+            lines.append(f"- `{item['name']}` — `{reason[:200]}`")
+        lines.extend(["", "</details>"])
     return "\n".join(lines) + "\n"
 
 
@@ -135,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="요약 제목에 표시할 플랫폼 이름 (예: Linux, Win64)",
     )
+    parser.add_argument(
+        "--config-json",
+        default=os.environ.get("CONFIG_JSON", ""),
+        help="ue_config.py 출력 JSON. skip_markers 로 시작하는 Info 가 있는 테스트를 건너뜀으로 집계 (기본: 환경 변수 CONFIG_JSON, 없으면 집계 안 함)",
+    )
     return parser
 
 
@@ -143,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_streams()
     args = build_parser().parse_args(argv)
     try:
-        summary = convert_report(args.index, args.junit)
+        markers = parse_skip_markers(args.config_json)
+        summary = convert_report(args.index, args.junit, markers)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"::error title=ue_test_report::{exc}", file=sys.stderr)
         if args.summary is not None:

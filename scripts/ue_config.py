@@ -15,7 +15,7 @@ ALLOWED_CONFIGS = ("Shipping", "Development")
 
 TOP_KEYS = {"uproject", "test_filter", "lfs", "ci", "release", "engine", "cache", "runners"}
 SECTION_KEYS: dict[str, set[str]] = {
-    "ci": {"targets", "run_tests"},
+    "ci": {"targets", "run_tests", "skip_markers"},
     "release": {"targets", "configuration", "keep_dev", "artifacts_bucket", "run_tests"},
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
@@ -75,6 +75,12 @@ def _require_targets(value: Any, field: str) -> list[str]:
     return seen
 
 
+def _require_str_list(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{field} 검증 실패: 문자열 배열 필요")
+    return [_require_str(item, field) for item in value]
+
+
 def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:
     val = raw.get(name, {})
     if not isinstance(val, dict):
@@ -109,6 +115,8 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
 
     ci_targets = _require_targets(ci.get("targets", ["Linux"]), "ci.targets")
     ci_run_tests = _require_bool(ci.get("run_tests", True), "ci.run_tests")
+    # 건너뜀으로 셀 Info 문구의 앞부분. CI·릴리스 리포트가 함께 사용
+    skip_markers = _require_str_list(ci.get("skip_markers", []), "ci.skip_markers")
     rel_targets = _require_targets(release.get("targets", ["Win64", "Linux"]), "release.targets")
     release_run_tests = _require_bool(release.get("run_tests", True), "release.run_tests")
     configuration = _require_str(release.get("configuration", "Shipping"), "release.configuration")
@@ -146,6 +154,7 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "lfs": lfs,
         "ci_targets": ci_targets,
         "ci_run_tests": ci_run_tests,
+        "skip_markers": skip_markers,
         "release_targets": rel_targets,
         "release_run_tests": release_run_tests,
         "configuration": configuration,

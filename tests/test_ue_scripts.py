@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -192,6 +193,106 @@ def test_ue_release_plan_workflow_guard() -> None:
     }
     with pytest.raises(ue_release_plan.PlanError, match="수동 태그"):
         ue_release_plan.decide(env, set(), workflows_differ=True)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@invalid", *args],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+def _commit(repo: Path, files: dict[str, str], tag: str = "") -> None:
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "c", "--no-gpg-sign")
+    if tag:
+        _git(repo, "tag", tag)
+
+
+CODE = "Game/Source/A.cpp"
+CODE_TEXT = "int main() { return 0; }\n" * 5
+
+
+@pytest.mark.parametrize(
+    ("tag", "files", "mode"),
+    [
+        pytest.param("v0.2.0.dev3-gaaaaaaa", {"docs/a.txt": "1"}, "none", id="docs"),
+        pytest.param("v0.2.0", {".github/workflows/pr.yml": "1"}, "none", id="workflow"),
+        pytest.param("dev-0.2.0.dev3-gaaaaaaa", {"Game/읽기.md": "1"}, "none", id="legacy-md"),
+        pytest.param("v0.2.0", {"docs/a.md": "1", CODE: "2"}, "dev", id="mixed"),
+        pytest.param("v0.2.0", {".github/config/ue.toml": "1"}, "dev", id="config"),
+        pytest.param("v0.2.0", {"Game/docs/a.txt": "1"}, "dev", id="nested-docs"),
+        pytest.param("", {"docs/a.md": "1"}, "dev", id="no-tag"),
+        pytest.param("nightly", {"docs/a.md": "1"}, "dev", id="unrelated-tag"),
+        pytest.param("v0.2.0", {}, "dev", id="rerun-of-tagged-commit"),
+    ],
+)
+def test_ue_release_plan_docs_only_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tag: str,
+    files: dict[str, str],
+    mode: str,
+) -> None:
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _commit(tmp_path, {CODE: "old"}, "v0.1.0")
+    _commit(tmp_path, {CODE: CODE_TEXT}, tag)
+    if files:
+        _commit(tmp_path, files)
+    if tag in ("", "nightly"):
+        _git(tmp_path, "tag", "-d", "v0.1.0")
+    assert _plan_mode(tmp_path, monkeypatch, capsys) == mode
+
+
+def test_ue_release_plan_rename_into_docs_is_code_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _commit(tmp_path, {CODE: CODE_TEXT}, "v0.1.0")
+    (tmp_path / "docs").mkdir()
+    _git(tmp_path, "mv", CODE, "docs/A.cpp")
+    _commit(tmp_path, {})
+    assert _plan_mode(tmp_path, monkeypatch, capsys) == "dev"
+
+
+def _plan_mode(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> str:
+    env = {
+        "EVENT": "push",
+        "REF": "refs/heads/main",
+        "DEFAULT_BRANCH": "main",
+        "DRY_RUN": "false",
+        "SHA": "HEAD",
+        "NEXT": "0.3.0",
+        "LABEL": "0.3.0.dev4-g1234567",
+        "IS_RELEASE": "false",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert ue_release_plan.main(["--repo", str(repo)]) == 0
+    return str(json.loads(capsys.readouterr().out)["mode"])
+
+
+def test_ue_release_plan_docs_only_keeps_manual_release() -> None:
+    env = {
+        "EVENT": "workflow_dispatch",
+        "REF": "refs/heads/main",
+        "DEFAULT_BRANCH": "main",
+        "DRY_RUN": "false",
+        "SHA": "b" * 40,
+        "NEXT": "0.3.0",
+        "LABEL": "0.3.0.dev1-gabcdef0",
+        "IS_RELEASE": "false",
+    }
+    assert ue_release_plan.decide(env, set(), docs_only=True)["mode"] == "release"
 
 
 def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:

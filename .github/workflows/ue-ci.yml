@@ -250,7 +250,6 @@ jobs:
           print(f"TEST_FILTER={shlex.quote(c['test_filter'])}")
           print(f"BUILD_CFG={shlex.quote(c['configuration'])}")
           print(f"RUN_TESTS={shlex.quote('true' if c['ci_run_tests'] else 'false')}")
-          print(f"MAX_PARALLEL={shlex.quote(str(c['max_parallel_actions']))}")
           print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
           print(f"USE_UBT={shlex.quote('true' if c['cache_ubt'] else 'false')}")
           PY
@@ -262,7 +261,6 @@ jobs:
           <?xml version="1.0" encoding="utf-8" ?>
           <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
             <ParallelExecutor>
-              <MaxProcessorCount>${MAX_PARALLEL}</MaxProcessorCount>
               <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
             </ParallelExecutor>
           </Configuration>
@@ -421,12 +419,10 @@ jobs:
           $bcDirHost = Join-Path $work ".ue-ci-home"
           New-Item -ItemType Directory -Force -Path $localDdc, $resultsDir, $bcDirHost | Out-Null
 
-          $maxParallel = $cfg.max_parallel_actions
           @"
           <?xml version="1.0" encoding="utf-8" ?>
           <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
             <ParallelExecutor>
-              <MaxProcessorCount>$maxParallel</MaxProcessorCount>
               <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
             </ParallelExecutor>
           </Configuration>

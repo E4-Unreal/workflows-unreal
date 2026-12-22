@@ -125,9 +125,8 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
     windows_variant = _require_str(
         engine.get("windows_variant", "dev-minimal"), "engine.windows_variant"
     )
-    max_parallel_actions = _require_pos_int(
-        engine.get("max_parallel_actions", 4), "engine.max_parallel_actions"
-    )
+    # 더 쓰지 않는 키. 기존 ue.toml 호환용으로 형식만 검증
+    _require_pos_int(engine.get("max_parallel_actions", 4), "engine.max_parallel_actions")
 
     cache_enabled = _require_bool(cache.get("enabled", True), "cache.enabled")
     cache_ddc = _require_bool(cache.get("ddc", True), "cache.ddc")
@@ -154,7 +153,6 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "artifacts_bucket": artifacts_bucket,
         "linux_variant": linux_variant,
         "windows_variant": windows_variant,
-        "max_parallel_actions": max_parallel_actions,
         "cache_enabled": cache_enabled,
         "cache_ddc": cache_ddc and cache_enabled,
         "cache_ubt": cache_ubt and cache_enabled,

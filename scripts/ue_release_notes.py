@@ -23,6 +23,7 @@ QUERY_JOBS = 4  # GitHub API 속도 제한 고려
 PER_PAGE = 100
 MAX_BODY_CHARS = 120_000  # GitHub Release 본문 한도 125,000자
 
+DEV_TAG_SHA_RE = re.compile(r"\.dev[0-9]+-g([0-9a-f]+)$")
 PR_TITLE_RE = re.compile(r"(?P<title>.*\S)\s*\(#(?P<number>[0-9]+)\)")
 TYPE_RE = re.compile(r"(?P<type>[A-Za-z]+)(?:\([^)]*\))?!?:\s*(?P<text>.+)")
 NOTE_RE = re.compile(
@@ -93,6 +94,12 @@ def _escape_html(text: str) -> str:
     return CODE_OR_LT_RE.sub(lambda m: m["code"] or "&lt;", text)
 
 
+def _compare_ref(tag: str) -> str:
+    """비교에 쓸 ref. 개발판 태그는 정리 때 지워지므로 태그에 든 커밋 sha 사용."""
+    match = DEV_TAG_SHA_RE.search(tag)
+    return match[1] if match else tag
+
+
 def fetch_commits(repo: str, previous_tag: str, sha: str, gh: GhRunner) -> list[dict[str, Any]]:
     """이전 태그(없으면 처음)부터 sha 까지의 커밋을 최신순으로 조회."""
     commits: list[dict[str, Any]] = []
@@ -107,7 +114,7 @@ def fetch_commits(repo: str, previous_tag: str, sha: str, gh: GhRunner) -> list[
             page += 1
 
     # 새 태그는 발행 때 생기므로 태그 대신 sha 로 비교
-    base = f"repos/{repo}/compare/{quote(previous_tag, safe='')}...{quote(sha, safe='')}"
+    base = f"repos/{repo}/compare/{quote(_compare_ref(previous_tag), safe='')}...{quote(sha, safe='')}"
     while True:
         data = json.loads(gh(["api", f"{base}?per_page={PER_PAGE}&page={page}"]))
         commits += data["commits"]
@@ -283,8 +290,10 @@ def build_notes(
         bodies = fetch_bodies(repo, prs[:MAX_PR_QUERIES], gh)
         compare = ""
         if previous_tag:
-            span = f"{previous_tag}...{tag}"
-            compare = f"이전 판과 비교: [{span}](https://github.com/{repo}/compare/{span})"
+            refs = f"{_compare_ref(previous_tag)}...{_compare_ref(tag)}"
+            compare = (
+                f"이전 판과 비교: [{previous_tag}...{tag}](https://github.com/{repo}/compare/{refs})"
+            )
         for titles_only in (False, True):
             if not titles_only and len(prs) > MAX_DETAILED_PRS:
                 continue

@@ -1464,6 +1464,7 @@ def test_ue_screens_accept_then_check(tmp_path: Path) -> None:
     assert _screens("accept", repo, *names, "--shots", shots).returncode == 0
     code, result = _check_screens(repo, shots, report)
     assert (code, result["ok"], result["failed"]) == (0, True, [])
+    assert result["attempts"] == 1
     assert [scene["ratio"] for scene in result["scenes"]] == [0, 0, 0, 0]
     assert [scene["worst_tile_ratio"] for scene in result["scenes"]] == [0, 0, 0, 0]
 
@@ -1472,7 +1473,8 @@ def test_ue_screens_accept_then_check(tmp_path: Path) -> None:
     _write_png(shots / "03_button.png", {button: (160, 85, 30)})
     (shots / "04_gone.png").unlink()
     _write_png(shots / "05_new.png")
-    (shots / "ue.log").write_text("엔진 로그", encoding="utf-8")
+    for name in ("ue.log", "ue-attempt1.log"):
+        (shots / name).write_text("엔진 로그", encoding="utf-8")
     summary = tmp_path / "summary.md"
     done = _screens(
         "check", repo, "--shots", shots, "--report", report, "--summary", summary
@@ -1486,12 +1488,14 @@ def test_ue_screens_accept_then_check(tmp_path: Path) -> None:
         "04_gone": "missing",
         "05_new": "new",
     }
+    assert result["attempts"] == 2
     assert result["scenes"][0]["title"] == "첫 화면"
     assert result["scenes"][2]["worst_tile_ratio"] > 0.5
     assert json.loads((report / "result.json").read_text(encoding="utf-8")) == result
     assert {path.name for path in report.iterdir()} == {
         "result.json",
         "ue.log",
+        "ue-attempt1.log",
         *(f"{name}.jpg" for name in result["failed"]),
     }
     text = summary.read_text(encoding="utf-8")
@@ -1613,6 +1617,117 @@ def test_ue_screens_capture_refuses_stale_shots(
     _write_png(tmp_path / "shots/old.png")
     assert ue_screens.main(args) == 1
     assert "이전 PNG" in capsys.readouterr().err
+
+
+REMOVED_LOG = "LogD3D12RHI: Error: GPU crash detected:\n- Device 0 Removed: DXGI_ERROR_DEVICE_REMOVED"
+
+
+@pytest.mark.parametrize(
+    ("runs", "code", "attempts"),
+    [
+        ([(REMOVED_LOG, 0, False), ("정상", 2, False)], 0, 2),
+        ([(REMOVED_LOG, 0, False), (REMOVED_LOG, 0, False)], 1, 2),  # 두 번까지만
+        ([(REMOVED_LOG, 0, False), ("느림", 0, True)], 1, 2),
+        ([("[HudCapture] 촬영 실패: 준비 안 됨", 0, False)], 1, 1),
+        ([("Fatal error: Assertion failed", 0, False)], 1, 1),
+        ([(REMOVED_LOG, 1, False)], 0, 1),  # 일부만 찍힘: check 가 판정
+        ([(REMOVED_LOG, 0, True)], 1, 1),  # 시간 초과
+    ],
+)
+def test_ue_screens_capture_retries_only_device_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runs: list[tuple[str, int, bool]],
+    code: int,
+    attempts: int,
+) -> None:
+    repo, out = _screens_repo(tmp_path), tmp_path / "shots"
+    executable = tmp_path / "engine/Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"")
+    out.mkdir()
+    (out / "ue-attempt1.log").write_text("지난 실행", encoding="utf-8")
+    logs = [log for log, _, _ in runs]
+    timeouts: list[float] = []
+
+    def run(command: list[str], stdout: Path, timeout: float) -> bool:
+        log, shots, timed_out = runs.pop(0)
+        assert not (out / "ue.log").exists()
+        timeouts.append(timeout)
+        (out / "ue.log").write_text(log, encoding="utf-8")
+        stdout.write_text(f"stdout {len(timeouts)}", encoding="utf-8")
+        for index in range(shots):
+            _write_png(out / f"s{index}.png")
+        time.sleep(0.02)
+        return timed_out
+
+    monkeypatch.setattr(ue_screens, "run_process", run)
+    args = ["capture", "--repo", str(repo), "--out", str(out), "--timeout-minutes", "1"]
+    assert ue_screens.main([*args, "--engine", str(tmp_path / "engine")]) == code
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["attempts"] == attempts == len(timeouts)
+    assert not runs
+    assert ("::warning" in captured.err) == (attempts == 2)
+    assert (out / "ue-attempt1.log").exists() == (attempts == 2)
+    assert (out / "ue.log").read_text(encoding="utf-8") == logs[-1]
+    if attempts == 2:
+        assert timeouts[1] < timeouts[0] == 60  # 두 시도가 제한 하나를 나눠 씀
+        assert (out / "ue-attempt1.log").read_text(encoding="utf-8") == logs[0]
+        assert (out / "stdout-attempt1.log").read_text(encoding="utf-8") == "stdout 1"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 컨테이너용 PowerShell 스크립트")
+@pytest.mark.parametrize(
+    ("first_log", "second_shot", "code", "retried"),
+    [
+        ("DXGI_ERROR_DEVICE_REMOVED", True, 0, True),
+        ("DXGI_ERROR_DEVICE_REMOVED", False, 23, True),
+        ("Fatal error", True, 23, False),
+    ],
+)
+def test_ue_screens_container_retry(
+    tmp_path: Path, first_log: str, second_shot: bool, code: int, retried: bool
+) -> None:
+    """엔진 자리에 cmd.exe 를 두고 컨테이너 스크립트를 실제로 실행."""
+    engine, out = tmp_path / "Engine", tmp_path / "out"
+    binaries = engine / "Binaries/Win64"
+    binaries.mkdir(parents=True)
+    out.mkdir()
+    shutil.copy(os.environ["COMSPEC"], binaries / "UnrealEditor-Cmd.exe")
+    lines = [
+        "@echo off",
+        f"if exist {tmp_path}\\ran goto second",
+        f"echo x> {tmp_path}\\ran",
+        f"echo {first_log}> {out}\\ue.log",
+        "exit 3",
+        ":second",
+        f"echo {first_log}> {out}\\ue.log",
+        *([f"echo x> {out}\\a.png"] if second_shot else []),
+        "exit 0",
+    ]
+    fake = tmp_path / "fake.cmd"
+    fake.write_text("\n".join(lines), encoding="utf-8")
+    source = (SCRIPTS_DIR / "ue_screens_container.ps1").read_text(encoding="utf-8-sig")
+    script = tmp_path / "capture.ps1"
+    source = source.replace("C:\\UnrealEngine\\Engine", str(engine))
+    # 이 PC 의 에디터가 띄운 캐시 서버를 기다리지 않게 함
+    source = source.replace("Get-Process zenserver", "Get-Process zenserver-test")
+    script.write_text(source, encoding="utf-8-sig")
+    values = {"ARGS": f"/c {fake}", "OUT": str(out), "MINUTES": "1", "TARGET": ""}
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, **{f"UE_SCREENS_{key}": value for key, value in values.items()}},
+        timeout=150,
+    )
+    assert done.returncode == code, done.stdout + done.stderr
+    assert ("RETRY" in done.stdout) == retried
+    assert (out / "ue-attempt1.log").exists() == retried
+    assert (out / "stdout-attempt1.log").exists() == retried
 
 
 def test_ue_screens_timeout_kills_only_own_tree(tmp_path: Path) -> None:

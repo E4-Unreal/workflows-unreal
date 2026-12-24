@@ -41,4 +41,8 @@ $dockerArgs = @(
 )
 docker rm -f $name *> $null
 & docker @dockerArgs
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+if (Test-Path (Join-Path $out "ue-attempt1.log")) {
+  Write-Host "::warning title=ue_screens::WARP 장치 제거로 한 번 다시 촬영 (첫 로그: ue-attempt1.log)"
+}
+exit $code

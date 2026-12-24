@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -39,6 +40,8 @@ MAX_TITLES_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 64 * 1024 * 1024
 
 LOG_NAMES = ("ue.log", "stdout.log")
+FIRST_LOG_NAMES = ("ue-attempt1.log", "stdout-attempt1.log")  # 다시 촬영했을 때 첫 시도 로그
+DEVICE_REMOVED_RE = re.compile(rb"DEVICE_REMOVED|GPU crash detected")
 RESULT_NAME = "result.json"
 # 콘솔 명령은 공백·쉼표로 나뉘므로 출력 폴더에 쓸 수 없음
 OUT_RE = re.compile(r"[A-Za-z0-9_.:/~-]+")
@@ -349,6 +352,42 @@ def run_process(command: list[str], stdout: Path, timeout: float) -> bool:
     return False
 
 
+def _device_removed(out: Path) -> bool:
+    """PNG 없이 WARP 장치 제거로 끝난 촬영인지 로그로 판정."""
+    if list_scenes(out, ".png"):
+        return False
+    try:
+        log = read_file(out / "ue.log", MAX_LOG_BYTES)
+    except (ScreensError, OSError):
+        return False
+    return bool(DEVICE_REMOVED_RE.search(log))
+
+
+def _keep_first_logs(out: Path) -> None:
+    """첫 시도 로그 보관. 남은 자식 프로세스가 잡고 있어도 되도록 이동 대신 복사."""
+    for name, first in zip(LOG_NAMES, FIRST_LOG_NAMES):
+        shutil.copyfile(out / name, out / first)
+        try:
+            (out / name).unlink()
+        except OSError:
+            continue  # 다음 시도가 덮어씀
+
+
+def run_capture(command: list[str], out: Path, timeout: float) -> tuple[bool, int]:
+    """촬영 실행 후 (시간 초과 여부, 시도 횟수) 반환. 장치 제거만 남은 시간 안에서 한 번 재시도."""
+    deadline = time.monotonic() + timeout
+    for name in FIRST_LOG_NAMES:
+        (out / name).unlink(missing_ok=True)
+    if run_process(command, out / "stdout.log", timeout):
+        return True, 1
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _device_removed(out):
+        return False, 1
+    _keep_first_logs(out)
+    _annotate("warning", f"WARP 장치 제거로 다시 촬영, 첫 로그: {out / FIRST_LOG_NAMES[0]}")
+    return run_process(command, out / "stdout.log", remaining), 2
+
+
 # --- 하위 명령 ---
 
 
@@ -390,7 +429,7 @@ def command_capture(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         raise ScreensError(f"촬영 거부: {out} 에 이전 PNG 있음, 빈 폴더 지정 필요")
     out.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
-    timed_out = run_process(command, out / "stdout.log", args.timeout_minutes * 60)
+    timed_out, attempts = run_capture(command, out, args.timeout_minutes * 60)
     shots = sorted(list_scenes(out, ".png"))
     if timed_out:
         _annotate("error", f"촬영 실패: {args.timeout_minutes:g}분 초과로 종료")
@@ -400,6 +439,7 @@ def command_capture(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         "out": str(out),
         "shots": shots,
         "timed_out": timed_out,
+        "attempts": attempts,
         "seconds": round(time.monotonic() - start),
     }
     return result, bool(shots) and not timed_out
@@ -451,7 +491,7 @@ def _prepare_report(report: Path, shots: Path, baseline: Path) -> None:
 
 def _copy_logs(shots: Path, report: Path) -> None:
     """엔진 로그를 결과 폴더로 복사. 컨테이너가 쓴 폴더를 그대로 올리지 않기 위한 처리."""
-    for name in LOG_NAMES:
+    for name in (*LOG_NAMES, *FIRST_LOG_NAMES):
         try:
             (report / name).write_bytes(read_file(shots / name, MAX_LOG_BYTES))
         except FileNotFoundError:
@@ -468,6 +508,8 @@ def render_summary(result: dict[str, Any]) -> str:
     """실패한 장면을 적은 Step Summary 마크다운."""
     failed = [scene for scene in result["scenes"] if scene["status"] != "same"]
     lines = ["## 기준 화면 검사", ""]
+    if result["attempts"] > 1:
+        lines += ["WARP 장치 제거로 한 번 다시 촬영 (첫 로그: `ue-attempt1.log`)", ""]
     if not result["scenes"]:
         return "\n".join([*lines, "기준 화면과 촬영한 화면이 모두 없음", ""])
     lines += [f"장면 {len(result['scenes'])}개 중 {len(failed)}개 다름", ""]
@@ -508,6 +550,7 @@ def command_check(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     result = {
         "ok": ok,
         "failed": failed,
+        "attempts": 2 if (args.shots / FIRST_LOG_NAMES[0]).exists() else 1,
         "max_ratio": screens["max_ratio"],
         "max_tile_ratio": screens["max_tile_ratio"],
         "scenes": scenes,

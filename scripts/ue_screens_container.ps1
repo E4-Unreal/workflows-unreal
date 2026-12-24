@@ -40,34 +40,49 @@ if ($env:UE_SCREENS_TARGET) {
 
 function Get-ShotCount { (Get-ChildItem $env:UE_SCREENS_OUT -Filter *.png | Measure-Object).Count }
 
+$log = Join-Path $env:UE_SCREENS_OUT 'ue.log'
+$stdout = Join-Path $env:UE_SCREENS_OUT 'stdout.log'
+$minutes = [int]$env:UE_SCREENS_MINUTES
 $start = @{
   FilePath               = "$engine\Binaries\Win64\UnrealEditor-Cmd.exe"
   ArgumentList           = $env:UE_SCREENS_ARGS
-  RedirectStandardOutput = Join-Path $env:UE_SCREENS_OUT 'stdout.log'
+  RedirectStandardOutput = $stdout
 }
-$process = Start-Process @start -PassThru -NoNewWindow
-$null = $process.Handle # 없으면 종료 코드를 읽지 못함
-$minutes = [int]$env:UE_SCREENS_MINUTES
-while (-not $process.WaitForExit(60000)) {
-  Write-Host "RUN $([int]$watch.Elapsed.TotalSeconds)s shots=$(Get-ShotCount)"
-  if ($watch.Elapsed.TotalMinutes -ge $minutes) {
-    taskkill /F /T /PID $process.Id | Out-Null
-    Write-Host "STOP timeout ${minutes}m shots=$(Get-ShotCount)"
-    exit 22
+# 두 시도가 시간 제한 하나를 나눠 씀
+foreach ($attempt in 1, 2) {
+  $process = Start-Process @start -PassThru -NoNewWindow
+  $null = $process.Handle # 없으면 종료 코드를 읽지 못함
+  while ($true) {
+    $left = $minutes * 60000 - $watch.ElapsedMilliseconds
+    if ($process.WaitForExit([int][Math]::Max(0, [Math]::Min(60000, $left)))) { break }
+    Write-Host "RUN $([int]$watch.Elapsed.TotalSeconds)s shots=$(Get-ShotCount)"
+    if ($watch.Elapsed.TotalMinutes -ge $minutes) {
+      taskkill /F /T /PID $process.Id | Out-Null
+      Write-Host "STOP timeout ${minutes}m shots=$(Get-ShotCount) attempt=$attempt"
+      exit 22
+    }
+  }
+  $shots = Get-ShotCount
+  # 엔진 종료 코드는 성공해도 0 이 아닐 수 있어 표시만
+  Write-Host "TIME capture $([int]$watch.Elapsed.TotalSeconds)s exit=$($process.ExitCode) shots=$shots attempt=$attempt"
+
+  # 캐시 서버가 파일을 닫은 뒤 재시도하거나 컨테이너 종료
+  $waited = 0
+  while ((Get-Process zenserver -ErrorAction SilentlyContinue) -and $waited -lt 60) {
+    Start-Sleep -Seconds 2
+    $waited += 2
+  }
+  if ($attempt -eq 2 -or $shots -gt 0 -or $watch.Elapsed.TotalMinutes -ge $minutes) { break }
+  # WARP 장치 제거로 한 장도 못 찍었을 때만 재시도. ue_screens.py run_capture 와 같은 조건
+  if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'DEVICE_REMOVED|GPU crash detected' -Quiet)) { break }
+  Write-Host 'RETRY WARP device removed'
+  foreach ($file in $log, $stdout) {
+    Copy-Item $file ($file -replace '\.log$', '-attempt1.log')
+    Remove-Item $file -ErrorAction SilentlyContinue
   }
 }
-$shots = Get-ShotCount
-# 엔진 종료 코드는 성공해도 0 이 아닐 수 있어 표시만
-Write-Host "TIME capture $([int]$watch.Elapsed.TotalSeconds)s exit=$($process.ExitCode) shots=$shots"
 
-# 캐시 서버가 파일을 닫은 뒤 컨테이너 종료
-$waited = 0
-while ((Get-Process zenserver -ErrorAction SilentlyContinue) -and $waited -lt 60) {
-  Start-Sleep -Seconds 2
-  $waited += 2
-}
 if ($shots -eq 0) {
-  $log = Join-Path $env:UE_SCREENS_OUT 'ue.log'
   if (Test-Path $log) { Get-Content $log -Tail 60 -Encoding utf8 | ForEach-Object { Write-Host $_ } }
   exit 23
 }

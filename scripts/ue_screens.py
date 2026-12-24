@@ -44,6 +44,10 @@ LOG_NAMES = ("ue.log", "stdout.log")
 # WARP 장치 제거가 여섯 번에 한 번꼴로 나(대부분 엔진 시작 때) 여러 번 시도. ue_screens_container.ps1 과 같은 값
 MAX_ATTEMPTS = 5
 DEVICE_REMOVED_RE = re.compile(rb"DEVICE_REMOVED|GPU crash detected")
+# 정상 종료든 오류든 엔진이 끝나며 남기는 기록. 하나도 없으면 이유를 못 남기고 끊긴 것
+ENDED_RE = re.compile(
+    rb"RequestExit|Fatal error|Assertion failed|Critical error|Unhandled Exception|Log file closed"
+)
 RESULT_NAME = "result.json"
 # 콘솔 명령은 공백·쉼표로 나뉘므로 출력 폴더에 쓸 수 없음
 OUT_RE = re.compile(r"[A-Za-z0-9_.:/~-]+")
@@ -276,6 +280,7 @@ def engine_args(project: str, screens: dict[str, Any], out: str) -> list[str]:
         "-dpcvars=r.AntiAliasingMethod=2,r.Nanite=0",
         "-UseFixedTimeStep",
         "-FPS=30",
+        "-forcelogflush",  # 갑자기 죽어도 마지막 줄까지 남김
         f"-abslog={log}",
         f"-ExecCmds={screens['exec'].replace('{out}', out)}",
     ]
@@ -364,13 +369,13 @@ def run_process(command: list[str], stdout: Path, timeout: float) -> bool:
     return False
 
 
-def _device_removed(out: Path) -> bool:
-    """WARP 장치 제거로 끊긴 촬영인지 로그로 판정."""
+def _interrupted(out: Path) -> bool:
+    """WARP 장치 제거로 끊겼거나 종료 기록 없이 끊긴 촬영인지 로그로 판정."""
     try:
         log = read_file(out / "ue.log", MAX_LOG_BYTES)
     except (ScreensError, OSError):
         return False
-    return bool(DEVICE_REMOVED_RE.search(log))
+    return bool(DEVICE_REMOVED_RE.search(log)) or not ENDED_RE.search(log)
 
 
 def _attempt_log(name: str, attempt: int) -> str:
@@ -396,7 +401,7 @@ def _clear_attempt(out: Path, attempt: int) -> None:
 
 
 def run_capture(command: list[str], out: Path, timeout: float) -> tuple[bool, int]:
-    """촬영 실행 후 (시간 초과 여부, 시도 횟수) 반환. 장치 제거만 남은 시간 안에서 재시도."""
+    """촬영 실행 후 (시간 초과 여부, 시도 횟수) 반환. 끊긴 촬영만 남은 시간 안에서 재시도."""
     deadline = time.monotonic() + timeout
     for attempt in range(1, MAX_ATTEMPTS):
         for name in LOG_NAMES:
@@ -406,11 +411,11 @@ def run_capture(command: list[str], out: Path, timeout: float) -> tuple[bool, in
         remaining = max(0.0, deadline - time.monotonic())
         if run_process(command, out / "stdout.log", remaining):
             return True, attempt
-        if attempt == MAX_ATTEMPTS or time.monotonic() >= deadline or not _device_removed(out):
+        if attempt == MAX_ATTEMPTS or time.monotonic() >= deadline or not _interrupted(out):
             return False, attempt
         _clear_attempt(out, attempt)
         log = out / _attempt_log(LOG_NAMES[0], attempt)
-        _annotate("warning", f"WARP 장치 제거로 다시 촬영, 실패한 로그: {log}")
+        _annotate("warning", f"엔진이 도중에 끊겨 다시 촬영, 실패한 로그: {log}")
         attempt += 1
 
 
@@ -538,7 +543,7 @@ def render_summary(result: dict[str, Any]) -> str:
     failed = [scene for scene in result["scenes"] if scene["status"] != "same"]
     lines = ["## 기준 화면 검사", ""]
     if result["attempts"] > 1:
-        lines += [f"WARP 장치 제거로 {result['attempts']}번째 시도에서 촬영 (실패한 로그: `ue-attempt*.log`)", ""]
+        lines += [f"엔진이 도중에 끊겨 {result['attempts']}번째 시도에서 촬영 (실패한 로그: `ue-attempt*.log`)", ""]
     if not result["scenes"]:
         return "\n".join([*lines, "기준 화면과 촬영한 화면이 모두 없음", ""])
     lines += [f"장면 {len(result['scenes'])}개 중 {len(failed)}개 다름", ""]

@@ -2,15 +2,16 @@
 #   UE_SCREENS_ARGS     엔진 인자 한 줄 (ue_screens.py engine-args 출력)
 #   UE_SCREENS_OUT      PNG 폴더
 #   UE_SCREENS_MINUTES  촬영 시간 제한(분)
+#   UE_SCREENS_WARP     있으면 시스템 판 대신 쓸 WARP DLL
 #   UE_SCREENS_TARGET, UE_SCREENS_PROJECT  있으면 촬영 전에 에디터 빌드
 # 종료 코드: 0 정상, 21 WARP 없음, 22 시간 초과, 23 PNG 없음, 그 밖은 빌드 실패
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $engine = 'C:\UnrealEngine\Engine'
 
-$warp = 'C:\Windows\System32\d3d10warp.dll'
+$warp = if ($env:UE_SCREENS_WARP) { $env:UE_SCREENS_WARP } else { 'C:\Windows\System32\d3d10warp.dll' }
 if (-not (Test-Path $warp)) { Write-Host "STOP $warp missing"; exit 21 }
-Write-Host "WARP $((Get-Item $warp).VersionInfo.FileVersion)"
+Write-Host "WARP $((Get-Item $warp).VersionInfo.FileVersion) $warp"
 
 # 이미지에 Media Foundation 이 없어 켜져 있으면 엔진 시작 실패
 $plugin = "$engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin"

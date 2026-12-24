@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import ue_config
+import ue_warp
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -48,6 +49,9 @@ DEVICE_REMOVED_RE = re.compile(rb"DEVICE_REMOVED|GPU crash detected")
 ENDED_RE = re.compile(
     rb"RequestExit|Fatal error|Assertion failed|Critical error|Unhandled Exception|Log file closed"
 )
+# 실제로 불린 WARP 버전. 파일 버전이라 뒤에 .0 이 붙음
+WARP_VERSION_RE = re.compile(rb"D3D10Warp Version: ([0-9.]+)")
+DEFAULT_WARP_CACHE = Path.home() / ".cache/ue-screens-warp"
 RESULT_NAME = "result.json"
 # 콘솔 명령은 공백·쉼표로 나뉘므로 출력 폴더에 쓸 수 없음
 OUT_RE = re.compile(r"[A-Za-z0-9_.:/~-]+")
@@ -257,18 +261,29 @@ def side_by_side(
 # --- 엔진 실행 ---
 
 
-def engine_args(project: str, screens: dict[str, Any], out: str) -> list[str]:
+def engine_args(
+    project: str, screens: dict[str, Any], out: str, warp_dll: str | None = None
+) -> list[str]:
     """로컬·CI 공통 엔진 인자. 화면 차이를 막기 위해 여기서만 정의."""
     out = out.replace("\\", "/").rstrip("/")
     if not OUT_RE.fullmatch(out):
         raise ScreensError(f"출력 폴더 {out!r} 사용 불가: 영문·숫자·_.:/~- 만 허용 (공백 불가)")
     log = out.replace("/", "\\") + "\\ue.log"
+    if bool(screens.get("warp")) != bool(warp_dll):
+        raise ScreensError("엔진 인자 생성 실패: [screens] warp 설정과 WARP DLL 경로가 함께 필요")
+    warp = []
+    if warp_dll:
+        # 엔진이 공백에서 값을 자름
+        if not OUT_RE.fullmatch(warp_dll.replace("\\", "/")):
+            raise ScreensError(f"WARP DLL 경로 {warp_dll!r} 사용 불가: 공백·특수 문자 불가")
+        warp = [f"-WarpDll={warp_dll}"]
     return [
         project,
         screens["map"],
         "-game",
         # TSR 은 CPU 렌더링에서 셰이더 생성 실패, Nanite 는 건물 누락
         "-warp",
+        *warp,
         "-RenderOffscreen",
         "-unattended",
         "-nosplash",
@@ -378,6 +393,18 @@ def _interrupted(out: Path) -> bool:
     return bool(DEVICE_REMOVED_RE.search(log)) or not ENDED_RE.search(log)
 
 
+def _warp_mismatch(out: Path, version: str) -> str | None:
+    """지정한 WARP 가 실제로 쓰였는지 로그로 확인. 다르면 이유 반환."""
+    try:
+        log = read_file(out / "ue.log", MAX_LOG_BYTES)
+    except FileNotFoundError:
+        return "ue.log 없음"
+    loaded = {match.decode() for match in WARP_VERSION_RE.findall(log)}
+    if loaded == {f"{version}.0"}:
+        return None
+    return f"기대 {version}, 실제 {', '.join(sorted(loaded)) or '기록 없음'}"
+
+
 def _attempt_log(name: str, attempt: int) -> str:
     """실패한 시도의 로그 이름 (ue.log, 1 → ue-attempt1.log)."""
     return name.replace(".log", f"-attempt{attempt}.log")
@@ -441,7 +468,16 @@ def command_engine_args(args: argparse.Namespace) -> tuple[dict[str, Any], bool]
     """컨테이너에 환경 변수로 넘길 엔진 인자 한 줄 생성."""
     config, screens = _load_screens(args)
     project = args.workspace.rstrip("\\/") + "\\" + config["uproject"].replace("/", "\\")
-    return {"args": subprocess.list2cmdline(engine_args(project, screens, args.out))}, True
+    return {"args": subprocess.list2cmdline(engine_args(project, screens, args.out, args.warp_dll))}, True
+
+
+def command_warp(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
+    """[screens] warp 버전의 DLL 을 캐시에 준비."""
+    _, screens = _load_screens(args)
+    version = screens.get("warp")
+    if not version:
+        raise ScreensError("ue.toml [screens] 에 warp 버전 없음")
+    return {"version": version, "dll": str(ue_warp.prepare(version, args.cache))}, True
 
 
 def command_capture(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
@@ -449,9 +485,14 @@ def command_capture(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     config, screens = _load_screens(args)
     project = args.repo.resolve() / config["uproject"]
     out = args.out.resolve()
+    warp = screens.get("warp")
+    dll = None
+    if warp:
+        path = args.warp_cache.resolve() / warp / ue_warp.DLL_NAME
+        dll = str(path if args.dry_run else ue_warp.prepare(warp, args.warp_cache.resolve()))
     command = [
         str(find_engine(project, args.engine)),
-        *engine_args(str(project), screens, str(out)),
+        *engine_args(str(project), screens, str(out), dll),
     ]
     if args.dry_run:
         return {"command": subprocess.list2cmdline(command), "dry_run": True}, True
@@ -542,6 +583,8 @@ def render_summary(result: dict[str, Any]) -> str:
     """실패한 장면을 적은 Step Summary 마크다운."""
     failed = [scene for scene in result["scenes"] if scene["status"] != "same"]
     lines = ["## 기준 화면 검사", ""]
+    if result.get("warp_error"):
+        lines += [f"지정한 WARP 로 찍지 않음: {result['warp_error']}", ""]
     if result["attempts"] > 1:
         lines += [f"엔진이 도중에 끊겨 {result['attempts']}번째 시도에서 촬영 (실패한 로그: `ue-attempt*.log`)", ""]
     if not result["scenes"]:
@@ -575,12 +618,13 @@ def command_check(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     shots = list_scenes(args.shots, ".png")
     titles = load_titles(args.repo, screens["titles"])
 
+    warp_error = _warp_mismatch(args.shots, screens["warp"]) if screens.get("warp") else None
     scenes = []
     for name in sorted(baseline.keys() | shots.keys()):
         scene = _check_scene(name, baseline.get(name), shots.get(name), screens, args.report)
         scenes.append(scene | {"title": titles.get(name, name)})
     failed = [scene["name"] for scene in scenes if scene["status"] != "same"]
-    ok = bool(scenes) and not failed
+    ok = bool(scenes) and not failed and not warp_error
     result = {
         "ok": ok,
         "failed": failed,
@@ -591,13 +635,17 @@ def command_check(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         "scenes": scenes,
         "report": str(args.report),
     }
+    if warp_error:
+        result["warp_error"] = warp_error
     (args.report / RESULT_NAME).write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as file:
             file.write(render_summary(result))
-    if not ok:
+    if warp_error:
+        _annotate("error", f"지정한 WARP 로 찍지 않음: {warp_error}")
+    if failed or not scenes:
         _annotate("error", f"기준 화면과 다름: {', '.join(failed) or '장면 없음'}")
     return result, ok
 
@@ -652,11 +700,21 @@ def build_parser() -> argparse.ArgumentParser:
     capture.add_argument("--out", type=Path, required=True, help="PNG 를 쓸 폴더 (공백 불가)")
     capture.add_argument("--engine", type=Path, help="엔진 설치 폴더 (예: C:/.../UE_5.9)")
     capture.add_argument("--timeout-minutes", type=float, default=40, help="시간 제한 (기본 40)")
+    capture.add_argument(
+        "--warp-cache",
+        type=Path,
+        default=DEFAULT_WARP_CACHE,
+        help="[screens] warp 의 DLL 캐시 폴더 (공백 불가, 기본 ~/.cache/ue-screens-warp)",
+    )
     capture.add_argument("--dry-run", action="store_true", help="실행하지 않고 명령만 출력")
 
     engine = add("engine-args", "컨테이너에 넘길 엔진 인자 출력", command_engine_args)
     engine.add_argument("--workspace", required=True, help="컨테이너 안 저장소 폴더")
     engine.add_argument("--out", required=True, help="컨테이너 안 PNG 폴더")
+    engine.add_argument("--warp-dll", help="컨테이너 안 WARP DLL 경로 ([screens] warp 가 있을 때)")
+
+    warp = add("warp", "[screens] warp 버전의 DLL 을 받아 캐시에 준비", command_warp)
+    warp.add_argument("--cache", type=Path, required=True, help="DLL 캐시 폴더")
 
     check = add("check", "촬영 결과를 기준 화면과 비교", command_check)
     check.add_argument("--shots", type=Path, required=True, help="촬영 PNG 폴더")
@@ -676,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         result, ok = args.handler(args)
-    except (ScreensError, ue_config.ConfigError, OSError, ValueError) as exc:
+    except (ScreensError, ue_config.ConfigError, ue_warp.WarpError, OSError, ValueError) as exc:
         _annotate("error", str(exc))
         return 1
     print(json.dumps(result, ensure_ascii=False))

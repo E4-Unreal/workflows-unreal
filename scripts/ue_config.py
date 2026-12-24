@@ -11,6 +11,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import ue_warp
+
 ALLOWED_TARGETS = ("Linux", "Win64")
 ALLOWED_CONFIGS = ("Shipping", "Development")
 
@@ -31,7 +33,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
-    "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
+    "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio", "warp"},
 }
 
 # 다른 화소가 이 비율을 넘으면 화면이 바뀐 것으로 판정 (ue_screens.py check)
@@ -154,6 +156,14 @@ def _screens(raw: dict[str, Any], ci_targets: list[str]) -> dict[str, Any]:
     titles = _require_repo_path(screens["titles"], "screens.titles")
     if not titles.endswith(".json"):
         raise ConfigError(f"screens.titles 검증 실패: .json 확장자 필요 ({titles})")
+    optional = {}
+    if "warp" in screens:  # 쓰지 않는 저장소의 출력은 그대로 유지
+        optional["warp"] = _require_str(screens["warp"], "screens.warp")
+        if optional["warp"] not in ue_warp.PACKAGES:
+            raise ConfigError(
+                f"screens.warp 검증 실패: 등록되지 않은 버전 {optional['warp']!r} "
+                f"(허용: {', '.join(ue_warp.PACKAGES)})"
+            )
     return {
         "map": map_name,
         "exec": command,
@@ -169,6 +179,7 @@ def _screens(raw: dict[str, Any], ci_targets: list[str]) -> dict[str, Any]:
             screens.get("max_strong_tile_ratio", SCREENS_MAX_STRONG_TILE_RATIO),
             "screens.max_strong_tile_ratio",
         ),
+        **optional,
     }
 
 

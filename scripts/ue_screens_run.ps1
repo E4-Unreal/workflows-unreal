@@ -19,7 +19,21 @@ if ($cfg.cache_ddc) {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$json = uv run --script (Join-Path $PSScriptRoot "ue_screens.py") engine-args --config-env CONFIG_JSON --workspace "C:\workspace" --out "C:/screens-out"
+# 버전을 정한 저장소만 그 WARP 를 받아 읽기 전용으로 붙임. 준비하지 못하면 시스템 판으로 넘어가지 않고 실패
+$warpArgs = @()
+$warpMount = @()
+$env:UE_SCREENS_WARP = ""
+if ($cfg.screens.warp) {
+  $cache = Join-Path $cfg.windows_cache_root "screens-warp"
+  $prepared = uv run --script (Join-Path $PSScriptRoot "ue_screens.py") warp --config-env CONFIG_JSON --cache $cache
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $folder = Split-Path -Parent ($prepared | ConvertFrom-Json).dll
+  $env:UE_SCREENS_WARP = "C:\screens-warp\d3d10warp.dll"
+  $warpArgs = @("--warp-dll", $env:UE_SCREENS_WARP)
+  $warpMount = @("-v", "${folder}:C:\screens-warp:ro")
+}
+
+$json = uv run --script (Join-Path $PSScriptRoot "ue_screens.py") engine-args --config-env CONFIG_JSON --workspace "C:\workspace" --out "C:/screens-out" @warpArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # docker 에 이름만 넘겨 값이 명령 문자열을 거치지 않게 함
 $env:UE_SCREENS_ARGS = ($json | ConvertFrom-Json).args
@@ -31,9 +45,10 @@ $dockerArgs = @(
   "-v", "${work}:C:\workspace",
   "-v", "${out}:C:\screens-out",
   "-v", "${ddc}:C:\screens-ddc",
-  "-v", "${PSScriptRoot}:C:\ue-scripts:ro",
+  "-v", "${PSScriptRoot}:C:\ue-scripts:ro"
+  $warpMount
   "-e", "UE-LocalDataCachePath=C:\screens-ddc",
-  "-e", "UE_SCREENS_ARGS", "-e", "UE_SCREENS_TARGET", "-e", "UE_SCREENS_PROJECT",
+  "-e", "UE_SCREENS_ARGS", "-e", "UE_SCREENS_TARGET", "-e", "UE_SCREENS_PROJECT", "-e", "UE_SCREENS_WARP",
   "-e", "UE_SCREENS_OUT=C:\screens-out", "-e", "UE_SCREENS_MINUTES=$minutes",
   "-w", "C:\workspace",
   $env:IMAGE,

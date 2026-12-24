@@ -19,6 +19,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드·이전 판 태그 결정 |
 | `scripts/ue_release_notes.py` | 이전 판 이후 병합된 PR 의 릴리즈 노트·화면 비교를 모아 Release 본문 생성 |
 | `scripts/ue_screens.py` | 게임 화면 촬영(`capture`)·기준 화면 비교(`check`)·교체(`accept`), 엔진 촬영 인자 정의 (`[screens]` 저장소만) |
+| `scripts/ue_warp.py` | 화면 촬영에 쓸 고정 버전 WARP DLL 내려받기·해시 확인 (버전·해시 목록) |
 | `scripts/ue_screens_cache.py` | 화면 촬영용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`) |
 | `scripts/ue_screens_run.ps1`, `scripts/ue_screens_container.ps1` | 러너에서 촬영 컨테이너 실행, 컨테이너 안 촬영 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
@@ -69,6 +70,7 @@ titles = "docs/ui/screens/titles.json"  # {"01_main": "첫 화면"}
 max_ratio = 0.0005     # 선택. 다른 화소의 전체 비율 한계
 max_tile_ratio = 0.1   # 선택. 가장 나쁜 32x32 칸의 비율 한계
 max_strong_tile_ratio = 0.02  # 선택. 채널 차가 32 를 넘는 화소만 센 칸의 비율 한계 (글자 획 하나)
+warp = "1.0.23"        # 선택. 시스템 판 대신 쓸 WARP(NuGet Microsoft.Direct3D.WARP) 버전
 ```
 
 ## 기준 화면 검사
@@ -87,6 +89,7 @@ uv run --script scripts/ue_screens.py accept 01_main 05_devices --repo ../MyGame
 ```
 
 - 채널별 밝기 차가 16을 넘는 화소를 다른 화소로 세고, 전체 비율과 32×32 칸 비율 중 하나라도 한계를 넘으면 바뀐 것으로 봅니다. 촬영한 PNG 도 기준과 같은 JPEG(품질 88)로 바꾼 뒤 비교합니다.
+- `warp` 를 정하면 러너가 NuGet 원본에서 그 버전을 받아 SHA256 을 확인한 뒤 `<windows_cache_root>\screens-warp` 에 두고, 컨테이너에 읽기 전용으로 붙여 `-WarpDll=<경로>` 를 엔진에 넘깁니다. 게임 쪽은 렌더러가 시작하기 전(`PostConfigInit` 모듈)에 이 DLL 을 먼저 불러와야 합니다. 준비에 실패하거나 엔진 로그의 `D3D10Warp Version` 이 다르면 시스템 판으로 넘어가지 않고 실패합니다. 쓸 수 있는 버전은 `scripts/ue_warp.py` 에 해시와 함께 등록합니다.
 - 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. 기본 브랜치 발행이 끝난 뒤 `screens-cache` job 이 갱신하고, PR 은 사본만 씁니다. 이 job 이 실패해도 발행 결과는 바뀌지 않지만, 끝날 때까지 Windows 러너와 다음 발행이 기다립니다.
 
 ## 새 프로젝트 도입

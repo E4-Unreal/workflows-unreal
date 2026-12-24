@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -9,9 +11,12 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 from argparse import Namespace
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +35,7 @@ import ue_screens
 import ue_screens_cache
 import ue_test_proof
 import ue_test_report
+import ue_warp
 
 
 class _FakePaginator:
@@ -1321,6 +1327,11 @@ def test_ue_config_screens_section() -> None:
     assert (config["screens"]["max_ratio"], config["screens"]["max_tile_ratio"]) == (0.0, 0.1)
 
 
+def test_ue_config_screens_warp_is_optional() -> None:
+    config = ue_config.parse_config({**SCREENS_RAW, "screens": {**SCREENS, "warp": "1.0.23"}})
+    assert config["screens"]["warp"] == "1.0.23"
+
+
 def test_ue_config_without_screens_keeps_output(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1373,6 +1384,8 @@ def test_ue_config_without_screens_keeps_output(
         ({"max_ratio": 1}, "screens.max_ratio"),
         ({"max_tile_ratio": True}, "screens.max_tile_ratio"),
         ({"max_strong_tile_ratio": 2}, "screens.max_strong_tile_ratio"),
+        ({"warp": "9.9.9"}, "screens.warp"),
+        ({"warp": 1}, "screens.warp"),
         ({"extra": 1}, "허용되지 않은 키"),
     ],
 )
@@ -1626,6 +1639,130 @@ def test_ue_screens_engine_args(
     assert ue_screens.main([*base, "--out", "C:/shots"]) == 1
 
 
+def _nupkg(dll: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(ue_warp.DLL_ENTRY, dll)
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def warp_download(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """등록 해시를 시험용 패키지로 바꾸고 내려받은 주소 기록."""
+    data, urls = _nupkg(b"dll"), []
+    hashes = [hashlib.sha256(item).hexdigest() for item in (data, b"dll")]
+    monkeypatch.setitem(ue_warp.PACKAGES, "1.0.23", ue_warp.Package(*hashes))
+
+    def fetch(url: str) -> bytes:
+        urls.append(url)
+        return data
+
+    monkeypatch.setattr(ue_warp, "fetch", fetch)
+    return urls
+
+
+def test_ue_screens_warp_downloads_once_and_repairs_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    warp_download: list[str],
+) -> None:
+    raw = {**SCREENS_RAW, "screens": {**SCREENS, "warp": "1.0.23"}}
+    monkeypatch.setenv("CFG", json.dumps(ue_config.parse_config(raw)))
+    args = ["warp", "--config-env", "CFG", "--cache", str(tmp_path)]
+    dll = tmp_path / "1.0.23/d3d10warp.dll"
+    for downloads in (1, 1):
+        assert ue_screens.main(args) == 0
+        assert json.loads(capsys.readouterr().out) == {"version": "1.0.23", "dll": str(dll)}
+        assert (dll.read_bytes(), len(warp_download)) == (b"dll", downloads)
+    dll.write_bytes(b"broken")
+    assert ue_screens.main(args) == 0
+    assert (dll.read_bytes(), len(warp_download)) == (b"dll", 2)
+    assert [path.name for path in dll.parent.iterdir()] == ["d3d10warp.dll"]
+
+    monkeypatch.setenv("CFG", json.dumps(ue_config.parse_config(SCREENS_RAW)))
+    assert ue_screens.main(args) == 1  # 버전을 정하지 않은 저장소
+
+
+@pytest.mark.parametrize("wrong", ["nupkg", "dll"])
+def test_ue_warp_rejects_wrong_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warp_download: list[str], wrong: str
+) -> None:
+    package = ue_warp.PACKAGES["1.0.23"]._replace(**{wrong: "0" * 64})
+    monkeypatch.setitem(ue_warp.PACKAGES, "1.0.23", package)
+    with pytest.raises(ue_warp.WarpError, match="SHA256"):
+        ue_warp.prepare("1.0.23", tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("errors", "calls"),
+    [
+        ([urllib.error.URLError("끊김")], 2),
+        ([TimeoutError()] * 3, 3),
+        ([urllib.error.HTTPError("u", 503, "x", Message(), None)], 2),
+        ([urllib.error.HTTPError("u", 404, "x", Message(), None)], 1),
+    ],
+)
+def test_ue_warp_fetch_retries_only_transient(
+    monkeypatch: pytest.MonkeyPatch, errors: list[Exception], calls: int
+) -> None:
+    done, waits = [], []
+
+    def urlopen(url: str, timeout: float) -> io.BytesIO:
+        done.append(timeout)
+        if len(done) <= len(errors):
+            raise errors[len(done) - 1]
+        return io.BytesIO(b"data")
+
+    monkeypatch.setattr(ue_warp, "urlopen", urlopen)
+    monkeypatch.setattr(ue_warp, "sleep", waits.append)
+    if calls > len(errors):
+        assert ue_warp.fetch("u") == b"data"
+    else:
+        with pytest.raises(ue_warp.WarpError, match="내려받기 실패"):
+            ue_warp.fetch("u")
+    assert (len(done), len(waits)) == (calls, calls - 1)
+
+
+def test_ue_screens_engine_args_warp(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = {**SCREENS_RAW, "screens": {**SCREENS, "warp": "1.0.23"}}
+    base = ["engine-args", "--config-env", "CFG", "--workspace", "C:\\w", "--out", "C:/shots"]
+    dll = ["--warp-dll", "C:\\screens-warp\\d3d10warp.dll"]
+    monkeypatch.setenv("CFG", json.dumps(ue_config.parse_config(raw)))
+    assert ue_screens.main([*base, *dll]) == 0
+    args = json.loads(capsys.readouterr().out)["args"]
+    assert " -warp -WarpDll=C:\\screens-warp\\d3d10warp.dll -RenderOffscreen " in args
+    assert ue_screens.main(base) == 1  # 시스템 판으로 넘어가지 않음
+    assert ue_screens.main([*base, "--warp-dll", "C:\\my dir\\d3d10warp.dll"]) == 1
+    monkeypatch.setenv("CFG", json.dumps(ue_config.parse_config(SCREENS_RAW)))
+    assert ue_screens.main([*base, *dll]) == 1
+
+
+@pytest.mark.parametrize(
+    ("log", "code"),
+    [
+        ("LogD3D12RHI:   D3D10Warp Version: 1.0.23.0", 0),
+        ("LogD3D12RHI:   D3D10Warp Version: 10.0.26100.10248", 1),
+        ("기록 없음", 1),
+        (None, 1),
+    ],
+)
+def test_ue_screens_check_requires_pinned_warp(tmp_path: Path, log: str | None, code: int) -> None:
+    repo, shots = _screens_repo(tmp_path), tmp_path / "shots"
+    _write_png(shots / "01_main.png")
+    assert _screens("accept", repo, "01_main", "--shots", shots).returncode == 0
+    with (repo / ".github/config/ue.toml").open("a", encoding="utf-8") as file:
+        file.write('\nwarp = "1.0.23"\n')
+    if log is not None:
+        (shots / "ue.log").write_text(log, encoding="utf-8")
+    result_code, result = _check_screens(repo, shots, tmp_path / "report")
+    assert (result_code, result["ok"], result["failed"]) == (code, code == 0, [])
+    assert ("warp_error" in result) == (code == 1)
+
+
 def test_ue_screens_capture_refuses_stale_shots(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1769,6 +1906,50 @@ def test_ue_screens_container_retry(
     assert (out / "ue-attempt1.log").exists() == retried
     assert (out / "stdout-attempt1.log").exists() == retried
     assert (out / "partial.png").exists() == (first_shot and not retried)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 러너용 PowerShell 스크립트")
+@pytest.mark.parametrize("warp", [False, True])
+def test_ue_screens_run_docker_arguments(tmp_path: Path, warp: bool) -> None:
+    """uv·docker 자리에 가짜 명령을 두고 컨테이너에 넘기는 인자 확인."""
+    fake, seen = tmp_path / "fake", tmp_path / "docker.txt"
+    fake.mkdir()
+    dll = tmp_path / "cache/d3d10warp.dll"
+    outputs = tmp_path / "warp.json", tmp_path / "args.json"
+    outputs[0].write_text(json.dumps({"dll": str(dll)}), encoding="utf-8")
+    outputs[1].write_text('{"args": "A"}', encoding="utf-8")
+    (fake / "uv.cmd").write_text(
+        f'@if "%4"=="warp" (type "{outputs[0]}") else (type "{outputs[1]}")\n', encoding="utf-8"
+    )
+    (fake / "docker.cmd").write_text(f'@echo %UE_SCREENS_WARP% %*>> "{seen}"\n', encoding="utf-8")
+    raw = {**SCREENS_RAW, "cache": {"ddc": False, "windows_cache_root": str(tmp_path)}}
+    if warp:
+        raw["screens"] = {**SCREENS, "warp": "1.0.23"}
+    env = {
+        **os.environ,
+        "PATH": f"{fake};{os.environ['PATH']}",
+        "CONFIG_JSON": json.dumps(ue_config.parse_config(raw)),
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "SCREENS_DIR": str(tmp_path / "work"),
+        "CONTAINER_BASE": "c",
+        "IMAGE": "image",
+    }
+    script = str(SCRIPTS_DIR / "ue_screens_run.ps1")
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = seen.read_text(encoding="utf-8").splitlines()[-1]
+    mount = f"-v {dll.parent}:C:\\screens-warp:ro -e UE-LocalDataCachePath"
+    assert (mount in line) == warp
+    assert line.startswith("C:\\screens-warp\\d3d10warp.dll ") == warp
+    assert "C:\\ue-scripts:ro -" in line
 
 
 def test_ue_screens_timeout_kills_only_own_tree(tmp_path: Path) -> None:

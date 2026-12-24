@@ -43,9 +43,6 @@ on:
       ARTIFACTS_SECRET_KEY:
         required: true
 
-permissions:
-  contents: write # 태그·Release 생성 및 개발판 정리
-
 concurrency:
   group: ue-release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && github.run_id || format('cut-{0}', github.ref)) || github.ref }}
   cancel-in-progress: false
@@ -54,6 +51,8 @@ jobs:
   plan:
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 15
+    permissions:
+      contents: read
     outputs:
       config: ${{ steps.cfg.outputs.config }}
       mode: ${{ steps.plan.outputs.mode }}
@@ -61,6 +60,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       create_tag: ${{ steps.plan.outputs.create_tag }}
+      previous_tag: ${{ steps.plan.outputs.previous_tag }}
       engine_version: ${{ steps.resolve.outputs.engine_version }}
       linux_image: ${{ steps.resolve.outputs.linux_image }}
       windows_image: ${{ steps.resolve.outputs.windows_image }}
@@ -140,6 +140,8 @@ jobs:
       && needs.plan.outputs.run_linux == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner_linux }}
     timeout-minutes: 180
+    permissions:
+      contents: read
     concurrency:
       group: ue-cache-${{ github.repository }}-linux
       cancel-in-progress: false
@@ -442,6 +444,8 @@ jobs:
       && needs.plan.outputs.run_win64 == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner_windows }}
     timeout-minutes: 180
+    permissions:
+      contents: read
     concurrency:
       group: ue-cache-${{ github.repository }}-win64
       cancel-in-progress: false
@@ -754,8 +758,7 @@ jobs:
       && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-win64.result == 'success') }}
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 20
-    permissions:
-      contents: write # 태그 생성·GitHub Release 발행·오래된 개발판 정리
+    # permissions 생략: 호출 쪽 권한 상속(contents: write 필수, pull-requests: read 선택). 여기서 요구하면 권한을 주지 않은 호출 저장소는 시작부터 실패
     steps:
       - name: 공용 스크립트 체크아웃
         uses: actions/checkout@v4
@@ -794,6 +797,7 @@ jobs:
           SHA: ${{ github.sha }}
           MODE: ${{ needs.plan.outputs.mode }}
           TAG: ${{ needs.plan.outputs.tag }}
+          PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
           ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
           ENDPOINT: ${{ inputs.artifacts_endpoint }}
           BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
@@ -811,20 +815,25 @@ jobs:
           SUMS="${TMP_DIR}/SHA256SUMS"
           : > "$SUMS"
 
-          {
-            echo "## UE ${ENGINE_VER} 빌드 아티팩트"
-            echo ""
-            if [ -n "$WIN_FILE" ]; then
-              echo "- **Win64**: [${WIN_FILE}](${ENDPOINT%/}/${BUCKET}/${REPO_NAME}/${TAG}/${WIN_FILE})"
-              echo "  - SHA256: \`${WIN_SHA}\`"
-              echo "${WIN_SHA}  ${WIN_FILE}" >> "$SUMS"
-            fi
-            if [ -n "$LIN_FILE" ]; then
-              echo "- **Linux**: [${LIN_FILE}](${ENDPOINT%/}/${BUCKET}/${REPO_NAME}/${TAG}/${LIN_FILE})"
-              echo "  - SHA256: \`${LIN_SHA}\`"
-              echo "${LIN_SHA}  ${LIN_FILE}" >> "$SUMS"
-            fi
-          } > "$NOTES"
+          BASE_URL="${ENDPOINT%/}/${BUCKET}/${REPO_NAME}/${TAG}"
+          ASSETS=()
+          if [ -n "$WIN_FILE" ]; then
+            ASSETS+=(--asset Win64 "$WIN_FILE" "$WIN_SHA" "${BASE_URL}/${WIN_FILE}")
+            echo "${WIN_SHA}  ${WIN_FILE}" >> "$SUMS"
+          fi
+          if [ -n "$LIN_FILE" ]; then
+            ASSETS+=(--asset Linux "$LIN_FILE" "$LIN_SHA" "${BASE_URL}/${LIN_FILE}")
+            echo "${LIN_SHA}  ${LIN_FILE}" >> "$SUMS"
+          fi
+
+          python3 .ue-workflows/scripts/ue_release_notes.py \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --previous-tag "$PREVIOUS_TAG" \
+            --sha "$SHA" \
+            --engine-version "$ENGINE_VER" \
+            "${ASSETS[@]}" \
+            --output "$NOTES"
 
           TITLE="$TAG"
           if [ "$MODE" = "release" ]; then

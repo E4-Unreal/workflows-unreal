@@ -113,6 +113,7 @@ jobs:
     uses: E4-Unreal/workflows-unreal/.github/workflows/ue-release.yml@v1
     permissions:
       contents: write # 태그·Release 생성 및 개발판 정리
+      pull-requests: read # 릴리즈 노트용 PR 본문 조회
     with:
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       clean_cache: ${{ github.event_name == 'workflow_dispatch' && inputs.clean_cache }}
@@ -159,6 +160,33 @@ jobs:
     secrets:
       ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
       ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+"""
+
+PR_TEMPLATE_MD = """## 왜
+
+## 릴리즈 노트
+
+<!--
+사용자가 알아볼 말로 한 줄씩. 분류는 추가·개선·수정·제거. 릴리즈 페이지에 그대로 표시.
+절을 비우면 PR 제목으로 대체.
+- 추가: 기기를 골라도 목록이 남고 상세가 옆에 나란히 보임
+- 수정: 버튼 그림이 가끔 크게 나오던 문제
+-->
+
+## 화면 비교
+
+<!--
+화면이 뚜렷하게 바뀐 PR 만. 같은 조건의 전체 화면을 docs/ui/changes/<주제>/ 에 커밋.
+**무엇이 달라졌는지**
+
+| 이전 | 이후 |
+|---|---|
+| ![이전](https://github.com/<저장소>/blob/<PR 커밋 sha>/docs/ui/changes/<주제>/<장면>_before.jpg?raw=true) | ![이후](https://github.com/<저장소>/blob/<PR 커밋 sha>/docs/ui/changes/<주제>/<장면>_after.jpg?raw=true) |
+
+<sub>같은 조건: 공간, 해상도, 언어, 예열 시간, 장면</sub>
+-->
+
+## 검증
 """
 
 ACTIONLINT_YML = """self-hosted-runner:
@@ -255,6 +283,7 @@ def build_files(
         ".github/workflows/release.yml": RELEASE_YML,
         ".github/workflows/prune.yml": PRUNE_YML,
         ".github/actionlint.yaml": ACTIONLINT_YML,
+        ".github/pull_request_template.md": PR_TEMPLATE_MD,
     }
 
 

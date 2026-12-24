@@ -21,6 +21,7 @@ import ue_artifacts
 import ue_config
 import ue_init_repo
 import ue_inject_version
+import ue_release_notes
 import ue_release_plan
 import ue_test_proof
 import ue_test_report
@@ -260,6 +261,15 @@ def test_ue_release_plan_docs_only_push(
     assert _plan_mode(tmp_path, monkeypatch, capsys) == mode
 
 
+def test_ue_release_plan_rerun_of_tagged_docs_commit_still_deploys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _commit(tmp_path, {CODE: CODE_TEXT}, "v0.1.0")
+    _commit(tmp_path, {"docs/a.md": "1"}, "v0.2.0.dev1-gaaaaaaa")
+    assert _plan_mode(tmp_path, monkeypatch, capsys) == "dev"
+
+
 def test_ue_release_plan_rename_into_docs_is_code_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -271,9 +281,66 @@ def test_ue_release_plan_rename_into_docs_is_code_change(
     assert _plan_mode(tmp_path, monkeypatch, capsys) == "dev"
 
 
+@pytest.mark.parametrize(
+    ("history", "overrides", "previous_tag"),
+    [
+        pytest.param(["v0.1.0", "v0.2.0.dev1-gaaaaaaa", ""], {}, "v0.2.0.dev1-gaaaaaaa", id="dev"),
+        pytest.param(["v0.1.0", ""], {}, "v0.1.0", id="dev-after-release"),
+        pytest.param(
+            ["v0.1.0", "v0.2.0.dev1-gaaaaaaa", "v0.2.0.dev2-gbbbbbbb"],
+            {},
+            "v0.2.0.dev1-gaaaaaaa",
+            id="rerun-skips-current-tag",
+        ),
+        pytest.param(
+            ["v0.1.0", "v0.2.0.dev1-gaaaaaaa", ""],
+            {"EVENT": "workflow_dispatch"},
+            "v0.1.0",
+            id="release-ignores-dev",
+        ),
+        pytest.param(
+            ["v0.1.0", "v0.2.0.dev1-gaaaaaaa", "v0.2.0"],
+            {"REF": "refs/tags/v0.2.0", "LABEL": "0.2.0", "IS_RELEASE": "true"},
+            "v0.1.0",
+            id="tag-push-skips-current-tag",
+        ),
+        pytest.param(
+            ["v0.2.0.dev1-gaaaaaaa", ""], {"EVENT": "workflow_dispatch"}, "", id="first-release"
+        ),
+        pytest.param(["nightly", ""], {}, "", id="no-released-tag"),
+    ],
+)
+def test_ue_release_plan_previous_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    history: list[str],
+    overrides: dict[str, str],
+    previous_tag: str,
+) -> None:
+    _git(tmp_path, "init", "-q", "-b", "main")
+    for index, tag in enumerate(history):
+        _commit(tmp_path, {CODE: f"int v = {index};\n"}, tag)
+    output = tmp_path / "out.txt"
+    plan = _plan(tmp_path, monkeypatch, capsys, "--github-output", str(output), **overrides)
+    assert plan["mode"] in ("dev", "release")
+    assert plan["previous_tag"] == previous_tag
+    assert f"previous_tag={previous_tag}" in output.read_text(encoding="utf-8").splitlines()
+
+
 def _plan_mode(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> str:
+    return _plan(repo, monkeypatch, capsys)["mode"]
+
+
+def _plan(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *extra: str,
+    **overrides: str,
+) -> dict[str, str]:
     env = {
         "EVENT": "push",
         "REF": "refs/heads/main",
@@ -284,10 +351,10 @@ def _plan_mode(
         "LABEL": "0.3.0.dev4-g1234567",
         "IS_RELEASE": "false",
     }
-    for key, value in env.items():
+    for key, value in (env | overrides).items():
         monkeypatch.setenv(key, value)
-    assert ue_release_plan.main(["--repo", str(repo)]) == 0
-    return str(json.loads(capsys.readouterr().out)["mode"])
+    assert ue_release_plan.main(["--repo", str(repo), *extra]) == 0
+    return dict(json.loads(capsys.readouterr().out))
 
 
 def test_ue_release_plan_docs_only_keeps_manual_release() -> None:
@@ -302,6 +369,299 @@ def test_ue_release_plan_docs_only_keeps_manual_release() -> None:
         "IS_RELEASE": "false",
     }
     assert ue_release_plan.decide(env, set(), docs_only=True)["mode"] == "release"
+
+
+NOTES_REPO = "E4-Unreal/game"
+PREVIOUS = "v0.1.0.dev1-gaaaaaaa"
+TAG = "v0.1.0.dev2-gbbbbbbb"
+WIN_ASSET = ue_release_notes.Asset("Win64", "Game.zip", "a" * 64, "https://s3/Game.zip")
+LINUX_ASSET = ue_release_notes.Asset("Linux", "Game.tar.gz", "b" * 64, "https://s3/Game.tar.gz")
+DOWNLOADS = f"""## 다운로드 (UE 5.9)
+- **Win64**: [Game.zip](https://s3/Game.zip)
+  - SHA256: `{"a" * 64}`
+- **Linux**: [Game.tar.gz](https://s3/Game.tar.gz)
+  - SHA256: `{"b" * 64}`
+"""
+IMAGE = "https://github.com/E4-Unreal/game/blob/{ref}/docs/ui/changes/panel/{name}.jpg?raw=true"
+
+
+class _FakeGitHub:
+    """커밋 비교·목록·PR 조회만 답하는 gh 대역 (commits 는 오래된 순)."""
+
+    def __init__(self, commits: list[str], bodies: dict[int, str | None] | None = None) -> None:
+        self.commits = [
+            {"sha": f"{index:040x}", "commit": {"message": message}}
+            for index, message in enumerate(commits, start=1)
+        ]
+        self.bodies = bodies or {}
+        self.calls: list[str] = []
+
+    def __call__(self, args: list[str]) -> str:
+        assert args[0] == "api"
+        self.calls.append(args[1])
+        path, _, query = args[1].removeprefix(f"repos/{NOTES_REPO}/").partition("?")
+        if path.startswith("pulls/"):
+            number = int(path.removeprefix("pulls/"))
+            if number not in self.bodies:
+                raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 403")
+            return json.dumps({"body": self.bodies[number]})
+        params = dict(item.split("=") for item in query.split("&"))
+        size, page = int(params["per_page"]), int(params["page"])
+        window = slice((page - 1) * size, page * size)
+        if path == "commits":
+            assert params["sha"] == "HEADSHA"
+            return json.dumps(self.commits[::-1][window])
+        assert path == f"compare/{PREVIOUS}...HEADSHA"
+        return json.dumps({"total_commits": len(self.commits), "commits": self.commits[window]})
+
+
+def _notes(gh: Any, previous_tag: str = PREVIOUS) -> str:
+    return ue_release_notes.build_notes(
+        NOTES_REPO, TAG, previous_tag, "HEADSHA", "5.9", [WIN_ASSET, LINUX_ASSET], gh
+    )
+
+
+def test_ue_release_notes_full_page() -> None:
+    first = """## 왜
+- 추가: 다른 절의 줄
+
+## 릴리즈 노트
+<!-- 양식 안내
+- 추가: 양식 예시
+-->
+- 추가: 목록 유지
+- **수정**： 버튼 크기
+
+## 화면 비교
+**목록이 남음**
+
+| 이전 | 이후 |
+|---|---|
+| ![이전](BEFORE) | ![이후](AFTER) |
+
+<sub>같은 조건: 한국어</sub>
+
+## 검증
+- 제거: 다른 절의 줄
+""".replace("BEFORE", IMAGE.format(ref="feat/panel", name="a_before")).replace(
+        "AFTER", IMAGE.format(ref="c" * 40, name="a_after")
+    )
+    gh = _FakeGitHub(
+        ["feat(ui): 패널 (#7)", "직접 올린 커밋", "perf: 계산 간격 확대 (#8)\n\n본문 (#99)"],
+        {7: first.replace("\n", "\r\n"), 8: "## 릴리즈 노트\n- 개선: 계산 속도\n- 제거: 옛 설정"},
+    )
+    sha = f"{1:040x}"
+    assert _notes(gh) == f"""## 변경 내용
+
+### 추가
+- 목록 유지 (#7)
+
+### 개선
+- 계산 속도 (#8)
+
+### 수정
+- 버튼 크기 (#7)
+
+### 제거
+- 옛 설정 (#8)
+
+## 화면 비교
+
+**목록이 남음 (#7)**
+
+| 이전 | 이후 |
+|---|---|
+| ![이전]({IMAGE.format(ref=sha, name="a_before")}) | ![이후]({IMAGE.format(ref=sha, name="a_after")}) |
+
+<sub>같은 조건: 한국어</sub>
+
+## 포함된 PR
+- #8 perf: 계산 간격 확대 (`0000000`)
+- #7 feat(ui): 패널 (`0000000`)
+
+이전 판과 비교: [{PREVIOUS}...{TAG}](https://github.com/{NOTES_REPO}/compare/{PREVIOUS}...{TAG})
+
+{DOWNLOADS}"""
+
+
+@pytest.mark.parametrize(
+    ("title", "category"),
+    [
+        ("feat(ui)!: 항목", "추가"),
+        ("fix: 항목", "수정"),
+        ("perf: 항목", "개선"),
+        ("refactor(core): 항목", "개선"),
+        ("docs: 항목", ""),
+        ("제목뿐인 PR", ""),
+    ],
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        "## 왜\n설명",
+        "## 릴리즈 노트\n<!--\n- 제거: 예시\n-->\n## 검증",
+        "## 릴리즈 노트\n```markdown\n- 제거: 예시\n```\n",
+        "```markdown\n## 릴리즈 노트\n- 제거: 예시\n```\n",
+        "<!-- 닫지 않은 주석\n## 릴리즈 노트\n- 제거: 예시\n",
+    ],
+    ids=["null", "no-section", "comment", "fence", "section-in-fence", "open-comment"],
+)
+def test_ue_release_notes_title_fallback(
+    capsys: pytest.CaptureFixture[str], title: str, category: str, body: str | None
+) -> None:
+    notes = _notes(_FakeGitHub([f"{title} (#3)"], {3: body}))
+    assert "예시" not in notes
+    assert f"- #3 {title} (`0000000`)" in notes
+    assert ("## 변경 내용" in notes) == bool(category)
+    if category:
+        assert f"### {category}\n- 항목 (#3)\n" in notes
+    assert "::warning" in capsys.readouterr().err
+
+
+def test_ue_release_notes_inline_code_is_not_comment() -> None:
+    body = "`<!--` 처리\n\n## 릴리즈 노트\n- 수정: `<!--` 표시와 <details> 태그\n"
+    notes = _notes(_FakeGitHub(["fix: <!-- 표시 (#3)"], {3: body}))
+    assert "- `<!--` 표시와 &lt;details> 태그 (#3)" in notes
+    assert "- #3 fix: &lt;!-- 표시" in notes
+
+
+def test_ue_release_notes_pr_forbidden_uses_title(capsys: pytest.CaptureFixture[str]) -> None:
+    notes = _notes(_FakeGitHub(["feat: 새 기능 (#4)", "fix: 오류 (#5)"], {5: "## 릴리즈 노트\n- 수정: 설명"}))
+    assert "### 추가\n- 새 기능 (#4)" in notes
+    assert "### 수정\n- 설명 (#5)" in notes
+    assert notes.endswith(DOWNLOADS)
+    assert "HTTP 403" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.CalledProcessError(1, "gh", stderr="HTTP 404\n::error::x"),
+        subprocess.TimeoutExpired("gh", 20),
+        FileNotFoundError("gh"),
+    ],
+    ids=["http", "timeout", "no-gh"],
+)
+def test_ue_release_notes_commit_failure_keeps_downloads(
+    capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    def broken(args: list[str]) -> str:
+        raise error
+
+    assert _notes(broken) == DOWNLOADS
+    err = capsys.readouterr().err
+    assert err.startswith("::warning") and err.count("\n") == 1
+
+
+def test_ue_release_notes_malformed_response_keeps_downloads() -> None:
+    assert _notes(lambda args: "{}") == DOWNLOADS
+    assert _notes(lambda args: "not json") == DOWNLOADS
+
+
+def test_ue_release_notes_reads_all_compare_pages() -> None:
+    gh = _FakeGitHub(["feat: 처음 (#1)", *["chore: 직접"] * 249, "fix: 마지막 (#2)"], {1: "", 2: ""})
+    notes = _notes(gh)
+    assert "- 처음 (#1)" in notes
+    assert "- 마지막 (#2)" in notes
+    assert sum("compare/" in call for call in gh.calls) == 3
+
+
+def test_ue_release_notes_first_release_lists_titles_only() -> None:
+    count = 131
+    section = "## 릴리즈 노트\n- 제거: 자세한 설명\n## 화면 비교\n**비교**\n\n| 이후 |\n|---|\n| ![이후](x.jpg) |\n"
+    gh = _FakeGitHub(
+        [f"feat: 기능{number} (#{number})" for number in range(1, count + 1)],
+        dict.fromkeys(range(1, count + 1), section),
+    )
+    notes = _notes(gh, previous_tag="")
+    assert "자세한 설명" not in notes
+    assert notes.count("- 기능") == count
+    assert "- 기능1 (#1)" in notes
+    assert "이전 판과 비교" not in notes
+    # 최근 PR 부터 10쌍
+    assert notes.count("![이후]") == 10
+    assert "**비교 (#131)**" in notes
+    assert "**비교 (#122)**" in notes
+    assert "**비교 (#121)**" not in notes
+
+
+@pytest.mark.parametrize(("count", "detailed"), [(30, True), (31, False)])
+def test_ue_release_notes_detail_limit(count: int, detailed: bool) -> None:
+    numbers = range(1, count + 1)
+    gh = _FakeGitHub(
+        [f"feat: 기능{n} (#{n})" for n in numbers],
+        dict.fromkeys(numbers, "## 릴리즈 노트\n- 추가: 자세한 설명"),
+    )
+    assert ("자세한 설명" in _notes(gh)) == detailed
+
+
+def test_ue_release_notes_comparison_limit_within_pr() -> None:
+    rows = "\n\n".join(f"**장면{n}**\n\n| 이후 |\n|---|\n| ![이후]({n}.jpg) |" for n in range(1, 13))
+    notes = _notes(_FakeGitHub(["feat: 화면 (#1)"], {1: f"## 화면 비교\n{rows}"}))
+    assert notes.count("![이후]") == 10
+    assert "**장면10 (#1)**" in notes
+    assert "장면11" not in notes
+
+
+def test_ue_release_notes_comparison_needs_image_and_gets_title() -> None:
+    gh = _FakeGitHub(
+        ["fix: 계산 (#1)", "feat: 화면 (#2)"],
+        {1: "## 화면 비교\n해당 없음", 2: "## 화면 비교\n![이후](a.jpg)"},
+    )
+    notes = _notes(gh)
+    assert "해당 없음" not in notes
+    assert "## 화면 비교\n\n**화면 (#2)**\n\n![이후](a.jpg)\n" in notes
+
+
+@pytest.mark.parametrize(
+    ("url", "pinned"),
+    [
+        (IMAGE.format(ref="feat/a/b", name="x"), True),
+        (IMAGE.format(ref="feat/docs/ui/changes/a", name="x"), True),
+        ("https://github.com/e4-unreal/Game/blob/main/docs/ui/changes/x.png", True),
+        ("https://github.com/E4-Unreal/other/blob/main/docs/ui/changes/x.jpg?raw=true", False),
+        ("https://github.com/E4-Unreal/game/blob/main/docs/ui/x.jpg?raw=true", False),
+        ("https://github.com/user-attachments/assets/1234", False),
+    ],
+)
+def test_ue_release_notes_pins_only_own_change_images(url: str, pinned: bool) -> None:
+    other = "https://example.com/docs/ui/changes/y.jpg"
+    body = f'## 화면 비교\n| <img src="{url}"> | ![이후]({other}) |'
+    notes = _notes(_FakeGitHub(["feat: 화면 (#1)"], {1: body}))
+    assert (url in notes) != pinned
+    assert (f"/blob/{1:040x}/docs/ui/changes/" in notes) == pinned
+    assert f"![이후]({other})" in notes
+
+
+def test_ue_release_notes_oversized_body_shrinks() -> None:
+    huge = "## 릴리즈 노트\n- 추가: " + "가" * 130_000
+    notes = _notes(_FakeGitHub(["feat: 기능 (#1)"], {1: huge}))
+    assert len(notes) < 125_000
+    assert "- 기능 (#1)" in notes
+    assert notes.endswith(DOWNLOADS)
+
+
+def test_ue_release_notes_keep_checksums_readable_by_promote() -> None:
+    link = f"[Game.zip](https://evil/Game.zip)\n- 추가: SHA256: `{'f' * 64}`"
+    gh = _FakeGitHub(
+        ["feat: [Game.tar.gz](https://evil) (#1)"], {1: f"## 릴리즈 노트\n- 추가: {link}"}
+    )
+    parsed = ue_artifacts._parse_release_sha256_map(_notes(gh))
+    assert parsed == {"Game.zip": "a" * 64, "Game.tar.gz": "b" * 64}
+
+
+def test_ue_release_notes_cli_writes_utf8_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))  # gh 없음: 네트워크 없이 다운로드 절만
+    output = tmp_path / "notes.md"
+    args = ["--repo", NOTES_REPO, "--tag", TAG, "--previous-tag", "", "--sha", "HEADSHA"]
+    args += ["--engine-version", "5.9", "--output", str(output)]
+    args += ["--asset", *WIN_ASSET, "--asset", *LINUX_ASSET]
+    assert ue_release_notes.main(args) == 0
+    assert output.read_bytes().decode("utf-8") == DOWNLOADS
+    assert json.loads(capsys.readouterr().out)["output"] == str(output)
 
 
 def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:
@@ -912,6 +1272,7 @@ def test_ue_init_repo_lifecycle(tmp_path: Path) -> None:
         encoding="utf-8"
     )
     assert "'!v*.dev*'" in rel_yml
+    assert "pull-requests: read" in rel_yml
     prune_yml = (tmp_path / ".github" / "workflows" / "prune.yml").read_text(
         encoding="utf-8"
     )

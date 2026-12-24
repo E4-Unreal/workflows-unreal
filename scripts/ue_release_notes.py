@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""이전 판 이후 병합된 PR 로 GitHub Release 본문을 만드는 CLI (읽기 전용 조회)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, NamedTuple
+from urllib.parse import quote
+
+CATEGORIES = ("추가", "개선", "수정", "제거")
+TYPE_CATEGORY = {"feat": "추가", "fix": "수정", "perf": "개선", "refactor": "개선"}
+MAX_DETAILED_PRS = 30
+MAX_COMPARISONS = 10
+MAX_PR_QUERIES = 100  # 화면 비교를 찾을 최근 PR 수
+QUERY_JOBS = 4  # GitHub API 속도 제한 고려
+PER_PAGE = 100
+MAX_BODY_CHARS = 120_000  # GitHub Release 본문 한도 125,000자
+
+PR_TITLE_RE = re.compile(r"(?P<title>.*\S)\s*\(#(?P<number>[0-9]+)\)")
+TYPE_RE = re.compile(r"(?P<type>[A-Za-z]+)(?:\([^)]*\))?!?:\s*(?P<text>.+)")
+NOTE_RE = re.compile(
+    rf"\s*[-*+]\s+\**(?P<category>{'|'.join(CATEGORIES)})\**\s*[:：]\**\s*(?P<text>.*\S)\s*"
+)
+BOLD_LINE_RE = re.compile(r"\s*\*\*(?P<title>.+?)\*\*\s*")
+IMAGE_RE = re.compile(r"!\[|<img\b", re.IGNORECASE)
+CODE_SPAN = r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)"
+# 코드 블록·인라인 코드·주석 중 먼저 시작한 것 우선, 닫히지 않으면 GitHub 표시처럼 끝까지
+HIDDEN_RE = re.compile(
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})[^`\n]*$.*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
+    rf"|(?P<code>{CODE_SPAN})"
+    r"|<!--.*?(?:-->|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+CODE_OR_LT_RE = re.compile(rf"(?P<code>{CODE_SPAN})|<")
+
+GhRunner = Callable[[list[str]], str]
+
+
+class PullRequest(NamedTuple):
+    """main 병합 커밋 하나에 대응하는 PR."""
+
+    number: int
+    title: str
+    sha: str
+
+
+class Asset(NamedTuple):
+    """다운로드 절에 적을 파일."""
+
+    platform: str
+    filename: str
+    sha256: str
+    url: str
+
+
+def _utf8_streams() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+
+def _run_gh(args: list[str]) -> str:
+    return subprocess.run(
+        ["gh", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=20,
+    ).stdout
+
+
+def _reason(exc: Exception) -> str:
+    detail = getattr(exc, "stderr", None)
+    return str(detail or exc)
+
+
+def _warn(message: str) -> None:
+    line = " ".join(message.split()).replace("%", "%25")
+    print(f"::warning title=ue_release_notes::{line}", file=sys.stderr)
+
+
+def _escape_html(text: str) -> str:
+    """제목·항목의 태그가 뒤따르는 본문을 가리지 않게 인라인 코드 밖 `<` 치환."""
+    return CODE_OR_LT_RE.sub(lambda m: m["code"] or "&lt;", text)
+
+
+def fetch_commits(repo: str, previous_tag: str, sha: str, gh: GhRunner) -> list[dict[str, Any]]:
+    """이전 태그(없으면 처음)부터 sha 까지의 커밋을 최신순으로 조회."""
+    commits: list[dict[str, Any]] = []
+    page = 1
+    if not previous_tag:
+        while True:
+            path = f"repos/{repo}/commits?sha={quote(sha, safe='')}&per_page={PER_PAGE}&page={page}"
+            batch = json.loads(gh(["api", path]))
+            commits += batch
+            if len(batch) < PER_PAGE:
+                return commits
+            page += 1
+
+    # 새 태그는 발행 때 생기므로 태그 대신 sha 로 비교
+    base = f"repos/{repo}/compare/{quote(previous_tag, safe='')}...{quote(sha, safe='')}"
+    while True:
+        data = json.loads(gh(["api", f"{base}?per_page={PER_PAGE}&page={page}"]))
+        commits += data["commits"]
+        if len(commits) >= data["total_commits"]:
+            break
+        if not data["commits"]:
+            _warn(f"커밋 일부 누락: {len(commits)}/{data['total_commits']}개만 조회")
+            break
+        page += 1
+    return commits[::-1]
+
+
+def pull_requests(commits: list[dict[str, Any]]) -> list[PullRequest]:
+    """커밋 제목 끝 (#번호) 로 PR 목록 구성 (같은 PR 은 최신 커밋 하나)."""
+    found: dict[int, PullRequest] = {}
+    for commit in commits:
+        subject = commit["commit"]["message"].partition("\n")[0].strip()
+        match = PR_TITLE_RE.fullmatch(subject)
+        if match:
+            number = int(match["number"])
+            found.setdefault(number, PullRequest(number, match["title"], commit["sha"]))
+    return list(found.values())
+
+
+def fetch_bodies(repo: str, prs: list[PullRequest], gh: GhRunner) -> dict[int, str]:
+    """PR 본문 조회. 실패한 PR 은 결과에서 제외."""
+
+    def fetch(pr: PullRequest) -> str | Exception:
+        try:
+            return json.loads(gh(["api", f"repos/{repo}/pulls/{pr.number}"]))["body"] or ""
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=QUERY_JOBS) as pool:
+        results = list(zip(prs, pool.map(fetch, prs)))
+    failed = [(pr, body) for pr, body in results if isinstance(body, Exception)]
+    if failed:
+        numbers = ", ".join(f"#{pr.number}" for pr, _ in failed)
+        _warn(f"PR 본문 조회 실패, 커밋 제목으로 대체: {numbers} ({_reason(failed[0][1])})")
+    return {pr.number: body for pr, body in results if isinstance(body, str)}
+
+
+def extract_section(body: str, heading: str) -> str:
+    """PR 본문에서 `## <heading>` 절 추출 (양식 주석·코드 블록 제외)."""
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text = HIDDEN_RE.sub(lambda m: m["code"] or "", text)
+    match = re.search(
+        rf"^##[ \t]+{re.escape(heading)}[ \t]*$(?P<section>.*?)(?=^##?[ \t]|\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    return match["section"].strip() if match else ""
+
+
+def note_items(pr: PullRequest, section: str) -> list[tuple[str, str]]:
+    """`- 분류: 내용` 줄을 (분류, 내용) 목록으로 해석."""
+    lines = [line for line in section.splitlines() if line.strip()]
+    matches = [match for line in lines if (match := NOTE_RE.fullmatch(line))]
+    if matches and len(matches) < len(lines):
+        _warn(f"#{pr.number} 릴리즈 노트에서 분류 없는 {len(lines) - len(matches)}줄 제외")
+    return [(match["category"], match["text"]) for match in matches]
+
+
+def title_items(pr: PullRequest) -> list[tuple[str, str]]:
+    """Conventional Commits 제목을 분류 항목으로 변환 (대상 밖 타입은 빈 목록)."""
+    match = TYPE_RE.fullmatch(pr.title)
+    category = TYPE_CATEGORY.get(match["type"].lower()) if match else None
+    return [(category, match["text"])] if match and category else []
+
+
+def pin_image_refs(text: str, repo: str, sha: str) -> str:
+    """같은 저장소 docs/ui/changes/ 이미지 주소의 ref 를 병합 커밋으로 치환."""
+    stop = r"\s()\"'<>|?#"
+    return re.sub(
+        rf"(https://github\.com/{re.escape(repo)}/(?:blob|raw)/)[^{stop}]+"
+        rf"(/docs/ui/changes/[^{stop}]+\.(?:jpe?g|png|gif|webp))",
+        rf"\g<1>{sha}\g<2>",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def comparison_block(pr: PullRequest, section: str, limit: int) -> tuple[str, int]:
+    """화면 비교 절을 최대 limit 쌍까지 옮기고 제목에 PR 번호 표시."""
+    lines: list[str] = []
+    title_at = 0  # 지금 비교의 제목 줄 위치
+    title_count = 0  # 그 제목 앞까지의 쌍 수
+    count = 0
+    titled = False
+    for line in section.splitlines():
+        title = BOLD_LINE_RE.fullmatch(line)
+        if title:
+            title_at, title_count = len(lines), count
+            titled = titled or count == 0
+            suffix = "" if f"(#{pr.number})" in title["title"] else f" (#{pr.number})"
+            line = f"**{title['title']}{suffix}**"
+        elif IMAGE_RE.search(line):
+            if count == limit:
+                if title_count == count:
+                    lines = lines[:title_at]  # 그림 없이 남는 제목 제거
+                break
+            count += 1
+        lines.append(line)
+    if not count:
+        return "", 0
+    if not titled:
+        match = TYPE_RE.fullmatch(pr.title)
+        text = _escape_html(match["text"] if match else pr.title)
+        lines[:0] = [f"**{text} (#{pr.number})**", ""]
+    return "\n".join(lines).strip(), count
+
+
+def render_changes(
+    repo: str, prs: list[PullRequest], bodies: dict[int, str], *, titles_only: bool
+) -> str:
+    """변경 내용·화면 비교·포함된 PR 절 생성."""
+    grouped: dict[str, list[str]] = {category: [] for category in CATEGORIES}
+    for pr in prs:
+        items: list[tuple[str, str]] = []
+        if not titles_only and pr.number in bodies:
+            items = note_items(pr, extract_section(bodies[pr.number], "릴리즈 노트"))
+            if not items:
+                _warn(f"#{pr.number} 릴리즈 노트 절 없음, 커밋 제목으로 대체")
+        for category, text in items or title_items(pr):
+            suffix = "" if text.endswith(f"(#{pr.number})") else f" (#{pr.number})"
+            grouped[category].append(f"- {_escape_html(text)}{suffix}")
+
+    comparisons: list[str] = []
+    remaining = MAX_COMPARISONS
+    for pr in prs:
+        if not remaining:
+            break
+        section = extract_section(bodies.get(pr.number, ""), "화면 비교")
+        block, count = comparison_block(pr, section, remaining)
+        if block:
+            comparisons.append(pin_image_refs(block, repo, pr.sha))
+            remaining -= count
+
+    parts: list[str] = []
+    if any(grouped.values()):
+        parts.append("## 변경 내용")
+        parts += [f"### {name}\n" + "\n".join(rows) for name, rows in grouped.items() if rows]
+    if comparisons:
+        parts += ["## 화면 비교", *comparisons]
+    if prs:
+        rows = [f"- #{pr.number} {_escape_html(pr.title)} (`{pr.sha[:7]}`)" for pr in prs]
+        parts.append("## 포함된 PR\n" + "\n".join(rows))
+    return "\n\n".join(parts)
+
+
+def render_downloads(engine_version: str, assets: list[Asset]) -> str:
+    """다운로드 절 생성 (줄 형식은 ue_artifacts.py promote 가 해석)."""
+    lines = [f"## 다운로드 (UE {engine_version})"]
+    for asset in assets:
+        lines.append(f"- **{asset.platform}**: [{asset.filename}]({asset.url})")
+        lines.append(f"  - SHA256: `{asset.sha256}`")
+    return "\n".join(lines)
+
+
+def build_notes(
+    repo: str,
+    tag: str,
+    previous_tag: str,
+    sha: str,
+    engine_version: str,
+    assets: list[Asset],
+    gh: GhRunner = _run_gh,
+) -> str:
+    """Release 본문 생성. 조회에 실패해도 다운로드 절은 항상 포함."""
+    downloads = render_downloads(engine_version, assets) + "\n"
+    try:
+        prs = pull_requests(fetch_commits(repo, previous_tag, sha, gh))
+        bodies = fetch_bodies(repo, prs[:MAX_PR_QUERIES], gh)
+        compare = ""
+        if previous_tag:
+            span = f"{previous_tag}...{tag}"
+            compare = f"이전 판과 비교: [{span}](https://github.com/{repo}/compare/{span})"
+        for titles_only in (False, True):
+            if not titles_only and len(prs) > MAX_DETAILED_PRS:
+                continue
+            changes = render_changes(repo, prs, bodies, titles_only=titles_only)
+            notes = "\n\n".join(part for part in (changes, compare, downloads) if part)
+            if len(notes) <= MAX_BODY_CHARS:
+                return notes
+        _warn(f"본문 {MAX_BODY_CHARS}자 초과, 변경 내용 생략")
+        return "\n\n".join(part for part in (compare, downloads) if part)
+    except Exception as exc:  # noqa: BLE001 - 변경 내용 문제로 빌드 끝난 판의 발행 중단 방지
+        _warn(f"변경 내용 생성 실패, 다운로드 절만 발행: {_reason(exc)}")
+        return downloads
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 인자 파서 생성."""
+    parser = argparse.ArgumentParser(
+        description="PR 본문의 릴리즈 노트·화면 비교를 모아 GitHub Release 본문 파일 생성 (발행 없음)",
+        epilog=(
+            "예: python3 scripts/ue_release_notes.py --repo E4-Unreal/project-test "
+            "--tag v0.1.0.dev2-gbbbbbbb --previous-tag v0.1.0.dev1-gaaaaaaa --sha <커밋 sha> "
+            "--engine-version 5.9 --asset Win64 Game.zip <sha256> https://... --output notes.md "
+            "(gh 로그인 또는 GH_TOKEN 필요. 종료 코드: 0 성공, 1 파일 쓰기 실패, 2 사용법 오류)"
+        ),
+    )
+    parser.add_argument("--repo", required=True, help="GitHub 저장소 (owner/name)")
+    parser.add_argument("--tag", required=True, help="발행할 태그")
+    parser.add_argument("--previous-tag", default="", help="이전 판 태그 (없으면 전체 이력)")
+    parser.add_argument("--sha", required=True, help="발행할 커밋 sha")
+    parser.add_argument("--engine-version", required=True, help="UE 버전 (예: 5.9)")
+    parser.add_argument(
+        "--asset",
+        nargs=4,
+        action="append",
+        default=[],
+        metavar=("PLATFORM", "FILE", "SHA256", "URL"),
+        help="다운로드 파일 (반복 가능)",
+    )
+    parser.add_argument("--output", type=Path, required=True, help="본문을 쓸 파일 경로")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 진입점."""
+    _utf8_streams()
+    args = build_parser().parse_args(argv)
+    notes = build_notes(
+        args.repo,
+        args.tag,
+        args.previous_tag,
+        args.sha,
+        args.engine_version,
+        [Asset(*values) for values in args.asset],
+    )
+    try:
+        args.output.write_bytes(notes.encode("utf-8"))
+    except OSError as exc:
+        print(f"::error title=ue_release_notes::본문 파일 쓰기 실패: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"output": str(args.output), "chars": len(notes)}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

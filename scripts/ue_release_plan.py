@@ -14,6 +14,7 @@ from pathlib import Path
 
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 LABEL_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+)-g[0-9a-f]+")
+FINAL_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 # 정식판 vX.Y.Z, 개발판 vX.Y.Z.devN-g<sha> 및 옛 개발판 접두사(dev-·없음)
 RELEASED_TAG_RE = re.compile(
     r"v[0-9]+\.[0-9]+\.[0-9]+|(?:dev-|v)?[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+-g[0-9a-f]+"
@@ -200,20 +201,41 @@ def _git_stdout(repo: Path, *args: str) -> str:
     ).stdout
 
 
+def _nearest_tag(
+    repo: Path, sha: str, pattern: re.Pattern[str], *, include_current: bool
+) -> str:
+    """pattern 에 맞는 가장 가까운 조상 태그 (없으면 빈 값)."""
+    merged = _git_stdout(repo, "tag", "--merged", sha).splitlines()
+    distances = {
+        tag: int(_git_stdout(repo, "rev-list", "--count", f"refs/tags/{tag}..{sha}"))
+        for tag in merged
+        if pattern.fullmatch(tag)
+    }
+    if not include_current:
+        distances = {tag: count for tag, count in distances.items() if count}
+    return min(distances, key=lambda tag: distances[tag], default="")
+
+
+def _previous_tag(repo: Path, sha: str, mode: str) -> str:
+    """릴리즈 노트 시작점인 이전 판 태그 (정식판은 정식 태그만, 실패·없음은 빈 값)."""
+    pattern = FINAL_TAG_RE if mode == "release" else RELEASED_TAG_RE
+    try:
+        # 재실행이면 현재 커밋에 이번 판 태그가 이미 존재
+        return _nearest_tag(repo, sha, pattern, include_current=False)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"::warning title=ue_release_plan::이전 판 태그 조회 실패: {exc}", file=sys.stderr)
+        return ""
+
+
 def _docs_only(repo: Path, sha: str) -> bool:
     """가장 가까운 조상 릴리스 태그 이후 변경의 문서·워크플로 한정 여부.
 
     판단 불가(태그 없음·git 실패)와 변경 0개(배포된 커밋 재실행)는 배포 쪽인 False.
     """
     try:
-        merged = _git_stdout(repo, "tag", "--merged", sha).splitlines()
-        tags = [tag for tag in merged if RELEASED_TAG_RE.fullmatch(tag)]
-        if not tags:
+        nearest = _nearest_tag(repo, sha, RELEASED_TAG_RE, include_current=True)
+        if not nearest:
             return False
-        nearest = min(
-            tags,
-            key=lambda tag: int(_git_stdout(repo, "rev-list", "--count", f"refs/tags/{tag}..{sha}")),
-        )
         # --no-renames: 코드가 docs/ 로 옮겨진 경우 원래 경로 삭제도 포함
         diff = _git_stdout(
             repo, "diff", "--no-renames", "--name-only", "-z", f"refs/tags/{nearest}", sha
@@ -278,6 +300,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         docs_only = env["EVENT"] == "push" and _docs_only(args.repo, env["SHA"])
         plan = decide(env, tags, workflows_differ=wf_diff, docs_only=docs_only)
+        publishes = plan["mode"] in ("dev", "release")
+        plan["previous_tag"] = (
+            _previous_tag(args.repo, env["SHA"], plan["mode"]) if publishes else ""
+        )
     except (PlanError, subprocess.CalledProcessError) as exc:
         print(f"::error title=ue_release_plan::{exc}", file=sys.stderr)
         return 1

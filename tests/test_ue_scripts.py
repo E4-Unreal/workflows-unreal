@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import struct
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from argparse import Namespace
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,8 @@ import ue_init_repo
 import ue_inject_version
 import ue_release_notes
 import ue_release_plan
+import ue_screens
+import ue_screens_cache
 import ue_test_proof
 import ue_test_report
 
@@ -1293,3 +1298,680 @@ def test_ue_init_repo_lifecycle(tmp_path: Path) -> None:
     )
     assert forced["ok"] is True
     assert ue_config.load_config(tmp_path, check_uproject=False)["lfs"] is True
+
+
+SCREENS = {
+    "map": "/Game/Maps/L_Main",
+    "exec": "scalability 3,Game.Capture {out} ko",
+    "baseline": "docs/ui/screens",
+    "titles": "docs/ui/screens/titles.json",
+}
+SCREENS_RAW = {"uproject": "A.uproject", "ci": {"targets": ["Win64"]}, "screens": SCREENS}
+
+
+def test_ue_config_screens_section() -> None:
+    assert ue_config.parse_config(SCREENS_RAW)["screens"] == {
+        **SCREENS,
+        "max_ratio": ue_config.SCREENS_MAX_RATIO,
+        "max_tile_ratio": ue_config.SCREENS_MAX_TILE_RATIO,
+        "max_strong_tile_ratio": ue_config.SCREENS_MAX_STRONG_TILE_RATIO,
+    }
+    limits = {"max_ratio": 0, "max_tile_ratio": 0.1}
+    config = ue_config.parse_config({**SCREENS_RAW, "screens": {**SCREENS, **limits}})
+    assert (config["screens"]["max_ratio"], config["screens"]["max_tile_ratio"]) == (0.0, 0.1)
+
+
+def test_ue_config_without_screens_keeps_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / ".github/config/ue.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('uproject = "Game/MyGame.uproject"\n', encoding="utf-8")
+    assert ue_config.main(["--repo", str(tmp_path), "--no-check-uproject"]) == 0
+    # 절 추가 전 출력을 그대로 옮긴 값
+    assert capsys.readouterr().out == (
+        '{"uproject":"Game/MyGame.uproject","project_name":"MyGame","test_filter":"MyGame.",'
+        '"lfs":true,"ci_targets":["Linux"],"ci_run_tests":true,"skip_markers":[],'
+        '"release_targets":["Win64","Linux"],"release_run_tests":true,'
+        '"configuration":"Shipping","keep_dev":5,"artifacts_bucket":"unreal",'
+        '"linux_variant":"dev-slim","windows_variant":"dev-minimal","cache_enabled":true,'
+        '"cache_ddc":true,"cache_ubt_linux":true,"cache_ubt_win64":true,"cache_ubt":true,'
+        '"windows_cache_root":"D:\\\\ue-cache","runner_light":"arc-linux-low",'
+        '"runner_linux":"arc-linux-xlarge","runner_windows":"vm-windows-xlarge"}\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        *(
+            ({"baseline": path}, "screens.baseline")
+            for path in (
+                "../out",
+                "docs/../../out",
+                "/etc",
+                "C:/x",
+                "C:x",
+                "docs\\ui",
+                "docs//ui",
+                "./docs",
+                "docs/ui/",
+                ".git/x",
+                "docs/a b",
+                "",
+            )
+        ),
+        ({"titles": "../titles.json"}, "screens.titles"),
+        ({"titles": "docs/titles.txt"}, "screens.titles"),
+        ({"map": "/Game/Main -log"}, "screens.map"),
+        ({"map": "Main"}, "screens.map"),
+        ({"exec": 'Capture {out}" -log'}, "screens.exec"),
+        ({"exec": "Capture {out}; whoami"}, "screens.exec"),
+        ({"exec": "Capture $env:X {out}"}, "screens.exec"),
+        ({"exec": "Capture"}, "screens.exec"),
+        ({"exec": "Capture {out} {out}"}, "screens.exec"),
+        ({"max_ratio": 1}, "screens.max_ratio"),
+        ({"max_tile_ratio": True}, "screens.max_tile_ratio"),
+        ({"max_strong_tile_ratio": 2}, "screens.max_strong_tile_ratio"),
+        ({"extra": 1}, "허용되지 않은 키"),
+    ],
+)
+def test_ue_config_rejects_invalid_screens(change: dict[str, Any], match: str) -> None:
+    with pytest.raises(ue_config.ConfigError, match=match):
+        ue_config.parse_config({**SCREENS_RAW, "screens": {**SCREENS, **change}})
+
+
+def test_ue_config_screens_needs_all_keys_and_win64() -> None:
+    with pytest.raises(ue_config.ConfigError, match="필수 항목 누락 exec, titles"):
+        partial = {"map": SCREENS["map"], "baseline": SCREENS["baseline"]}
+        ue_config.parse_config({**SCREENS_RAW, "screens": partial})
+    with pytest.raises(ue_config.ConfigError, match="Win64"):
+        ue_config.parse_config({"uproject": "A.uproject", "screens": SCREENS})
+
+
+Pixel = tuple[int, int, int]
+GRAY: Pixel = (90, 90, 90)
+
+
+def _write_png(
+    path: Path, boxes: dict[tuple[int, int, int, int], Pixel] | None = None, size=(320, 180)
+) -> None:
+    """회색 바탕에 (x, y, 폭, 높이) 사각형을 그린 PNG. Pillow 없이 도는 환경용."""
+    width, height = size
+    rows = [bytearray(bytes(GRAY) * width) for _ in range(height)]
+    for (x, y, w, h), color in (boxes or {}).items():
+        for row in rows[y : y + h]:
+            row[x * 3 : (x + w) * 3] = bytes(color) * w
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(b"".join(b"\0" + bytes(row) for row in rows))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    )
+
+
+def _screens_repo(root: Path) -> Path:
+    repo = root / "repo"
+    config = repo / ".github/config/ue.toml"
+    config.parent.mkdir(parents=True)
+    lines = ['uproject = "Game.uproject"', "[ci]", 'targets = ["Win64"]', "[screens]"]
+    lines += [f"{key} = {json.dumps(value)}" for key, value in SCREENS.items()]
+    config.write_text("\n".join(lines), encoding="utf-8")
+    (repo / "Game.uproject").write_text('{"EngineAssociation": "5.9"}', encoding="utf-8")
+    titles = repo / SCREENS["titles"]
+    titles.parent.mkdir(parents=True)
+    titles.write_text('{"01_main": "첫 화면"}', encoding="utf-8")
+    return repo
+
+
+def _screens(command: str, repo: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
+    """Pillow 가 필요한 명령은 PEP 723 의존과 함께 실제 스크립트로 실행."""
+    script = ["uv", "run", "--script", str(SCRIPTS_DIR / "ue_screens.py"), command]
+    return subprocess.run(
+        [*script, *map(str, args), "--repo", str(repo)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+
+def _check_screens(repo: Path, shots: Path, report: Path) -> tuple[int, dict[str, Any]]:
+    done = _screens("check", repo, "--shots", shots, "--report", report)
+    assert done.stdout, done.stderr
+    return done.returncode, json.loads(done.stdout)
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """폴더 링크. Windows 는 권한이 필요 없는 정션."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_ue_screens_accept_then_check(tmp_path: Path) -> None:
+    repo, shots, report = _screens_repo(tmp_path), tmp_path / "shots", tmp_path / "report"
+    button = (40, 40, 60, 20)
+    for name in ("01_main", "02_menu", "03_button", "04_gone"):
+        _write_png(shots / f"{name}.png", {button: (30, 120, 200)})
+    names = ["01_main", "02_menu", "03_button", "04_gone"]
+    assert _screens("accept", repo, *names, "--shots", shots).returncode == 0
+    code, result = _check_screens(repo, shots, report)
+    assert (code, result["ok"], result["failed"]) == (0, True, [])
+    assert result["attempts"] == 1
+    assert [scene["ratio"] for scene in result["scenes"]] == [0, 0, 0, 0]
+    assert [scene["worst_tile_ratio"] for scene in result["scenes"]] == [0, 0, 0, 0]
+
+    # 패널 이동, 밝기가 비슷한 색 변화, 없어진 장면, 새 장면
+    _write_png(shots / "02_menu.png", {(140, 40, 60, 20): (30, 120, 200)})
+    _write_png(shots / "03_button.png", {button: (160, 85, 30)})
+    (shots / "04_gone.png").unlink()
+    _write_png(shots / "05_new.png")
+    for name in ("ue.log", "ue-attempt1.log"):
+        (shots / name).write_text("엔진 로그", encoding="utf-8")
+    summary = tmp_path / "summary.md"
+    done = _screens(
+        "check", repo, "--shots", shots, "--report", report, "--summary", summary
+    )
+    result = json.loads(done.stdout)
+    assert done.returncode == 1
+    assert {scene["name"]: scene["status"] for scene in result["scenes"]} == {
+        "01_main": "same",
+        "02_menu": "changed",
+        "03_button": "changed",
+        "04_gone": "missing",
+        "05_new": "new",
+    }
+    assert result["attempts"] == 2
+    assert result["scenes"][0]["title"] == "첫 화면"
+    assert result["scenes"][2]["worst_tile_ratio"] > 0.5
+    assert json.loads((report / "result.json").read_text(encoding="utf-8")) == result
+    assert {path.name for path in report.iterdir()} == {
+        "result.json",
+        "ue.log",
+        "ue-attempt1.log",
+        *(f"{name}.jpg" for name in result["failed"]),
+    }
+    text = summary.read_text(encoding="utf-8")
+    assert all(f"`{name}`" in text for name in result["failed"]) and "01_main" not in text
+
+    # 이름을 적은 장면만 교체하고 나머지는 그대로
+    baseline = repo / SCREENS["baseline"]
+    before = {path.name: path.read_bytes() for path in baseline.glob("*.jpg")}
+    assert _screens("accept", repo, "02_menu", "--shots", shots).returncode == 0
+    after = {path.name: path.read_bytes() for path in baseline.glob("*.jpg")}
+    assert {name for name in after if after[name] != before.get(name)} == {"02_menu.jpg"}
+    assert _screens("accept", repo, "05_new", "09_none", "--shots", shots).returncode == 1
+    assert not (baseline / "05_new.jpg").exists()
+
+
+def test_ue_screens_tile_limit_catches_small_change(tmp_path: Path) -> None:
+    repo, shots, report = _screens_repo(tmp_path), tmp_path / "shots", tmp_path / "report"
+    _write_png(shots / "a.png", size=(1920, 1080))
+    assert _screens("accept", repo, "a", "--shots", shots).returncode == 0
+    # 마지막 행은 높이 24화소만 남은 칸
+    _write_png(shots / "a.png", {(1888, 1056, 32, 24): (250, 250, 250)}, size=(1920, 1080))
+    code, result = _check_screens(repo, shots, report)
+    scene = result["scenes"][0]
+    assert code == 1
+    assert scene["ratio"] < result["max_ratio"]
+    assert scene["worst_tile_ratio"] == 1.0
+    assert scene["worst_tile"] == [1888, 1056]
+
+
+@pytest.mark.parametrize(
+    ("size", "step", "code"),
+    [
+        ((6, 6), 120, 1),  # 글자 획 하나: 칸의 3.5% 지만 셈
+        ((8, 8), 24, 0),  # 3D 배경의 흔들림: 넓어도 약함
+        ((3, 3), 120, 0),  # 세도 아주 작음
+    ],
+)
+def test_ue_screens_separates_glyph_from_jitter(
+    tmp_path: Path, size: tuple[int, int], step: int, code: int
+) -> None:
+    repo, shots, report = _screens_repo(tmp_path), tmp_path / "shots", tmp_path / "report"
+    base, box = (60, 60, 60), (72, 72, *size)
+    _write_png(shots / "a.png", {(0, 0, 640, 480): base}, size=(640, 480))
+    assert _screens("accept", repo, "a", "--shots", shots).returncode == 0
+    changed = tuple(value + step for value in base)
+    _write_png(shots / "a.png", {(0, 0, 640, 480): base, box: changed}, size=(640, 480))
+    result = _check_screens(repo, shots, report)
+    scene = result[1]["scenes"][0]
+    assert result[0] == code, scene
+    assert scene["ratio"] < result[1]["max_ratio"]
+    assert scene["worst_tile_ratio"] < result[1]["max_tile_ratio"]
+
+
+def test_ue_screens_check_fails_on_unusable_input(tmp_path: Path) -> None:
+    repo, shots, report = _screens_repo(tmp_path), tmp_path / "shots", tmp_path / "report"
+    code, result = _check_screens(repo, shots, report)
+    assert (code, result["scenes"]) == (1, [])  # 기준도 촬영도 없음
+
+    _write_png(shots / "a.png")
+    _write_png(shots / "b.png")
+    _write_png(shots / "c.png")
+    assert _screens("accept", repo, "a", "b", "c", "--shots", shots).returncode == 0
+    (shots / "a.png").write_bytes((shots / "a.png").read_bytes()[:60])  # 쓰다 만 파일
+    _write_png(shots / "b.png", size=(320, 200))
+    _write_png(shots / "c.png", size=(5000, 4000))
+    code, result = _check_screens(repo, shots, report)
+    assert code == 1
+    assert [scene["status"] for scene in result["scenes"]] == ["error", "changed", "error"]
+
+
+def test_ue_screens_rejects_links_and_bad_names(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    _write_png(outside / "a.png")
+    repo = _screens_repo(tmp_path)
+    baseline = repo / SCREENS["baseline"]
+    shutil.rmtree(baseline.parent)
+    _link_folder(baseline.parent, outside)  # 중간 폴더가 저장소 밖을 가리킴
+    with pytest.raises(ue_screens.ScreensError, match="링크"):
+        ue_screens.repo_path(repo, SCREENS["baseline"])
+    accept = ["accept", "a", "--repo", str(repo), "--shots", str(outside)]
+    assert ue_screens.main(accept) == 1
+    assert [path.name for path in outside.iterdir()] == ["a.png"]
+
+    link = tmp_path / "link"
+    _link_folder(link, outside)
+    with pytest.raises(ue_screens.ScreensError, match="링크"):
+        ue_screens.list_scenes(link, ".png")
+    with pytest.raises(ue_screens.ScreensError, match="링크"):
+        ue_screens.read_file(link, 10)
+    with pytest.raises(ue_screens.ScreensError, match="초과"):
+        ue_screens.read_file(outside / "a.png", 10)
+    for name in ("a b.png", "a.PNG", "한글.png", "a.b.png", "a.jpg"):
+        folder = tmp_path / f"names{len(name)}"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_bytes(b"")
+        with pytest.raises(ue_screens.ScreensError, match="이름"):
+            ue_screens.list_scenes(folder, ".png")
+        path.unlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows 파일 심볼릭 링크는 관리자 권한 필요")
+def test_ue_screens_rejects_file_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "secret"
+    target.write_text("x", encoding="utf-8")
+    (tmp_path / "a.png").symlink_to(target)
+    with pytest.raises(ue_screens.ScreensError, match="링크"):
+        ue_screens.read_file(tmp_path / "a.png", 10)
+
+
+def test_ue_screens_engine_args(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CFG", json.dumps(ue_config.parse_config(SCREENS_RAW)))
+    base = ["engine-args", "--config-env", "CFG", "--workspace", "C:\\workspace"]
+    assert ue_screens.main([*base, "--out", "C:/shots"]) == 0
+    assert json.loads(capsys.readouterr().out)["args"] == (
+        "C:\\workspace\\A.uproject /Game/Maps/L_Main -game -warp -RenderOffscreen -unattended"
+        " -nosplash -nosound -windowed -ResX=1920 -ResY=1080 -ForceRes"
+        " -dpcvars=r.AntiAliasingMethod=2,r.Nanite=0 -UseFixedTimeStep -FPS=30"
+        ' -abslog=C:\\shots\\ue.log "-ExecCmds=scalability 3,Game.Capture C:/shots ko"'
+    )
+    for out in ("C:/my shots", 'C:/a"b', "C:/a,quit"):
+        assert ue_screens.main([*base, "--out", out]) == 1
+    monkeypatch.setenv("CFG", json.dumps(ue_config.parse_config({"uproject": "A.uproject"})))
+    assert ue_screens.main([*base, "--out", "C:/shots"]) == 1
+
+
+def test_ue_screens_capture_refuses_stale_shots(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _screens_repo(tmp_path)
+    engine = tmp_path / "engine"
+    executable = engine / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+    args = ["capture", "--repo", str(repo), "--out", str(tmp_path / "shots")]
+    args += ["--engine", str(engine)]
+    assert ue_screens.main([*args, "--dry-run"]) == 1  # 엔진 없음
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"")
+    capsys.readouterr()
+    assert ue_screens.main([*args, "--dry-run"]) == 0
+    assert "-ExecCmds=" in json.loads(capsys.readouterr().out)["command"]
+    _write_png(tmp_path / "shots/old.png")
+    assert ue_screens.main(args) == 1
+    assert "이전 PNG" in capsys.readouterr().err
+
+
+REMOVED_LOG = "LogD3D12RHI: Error: GPU crash detected:\n- Device 0 Removed: DXGI_ERROR_DEVICE_REMOVED"
+
+
+@pytest.mark.parametrize(
+    ("runs", "code", "attempts"),
+    [
+        ([(REMOVED_LOG, 0, False), ("정상", 2, False)], 0, 2),
+        ([(REMOVED_LOG, 0, False)] * 4 + [("정상", 2, False)], 0, 5),
+        ([(REMOVED_LOG, 0, False)] * 5, 1, 5),  # 다섯 번까지만
+        ([(REMOVED_LOG, 0, False), ("느림", 0, True)], 1, 2),
+        ([("[HudCapture] 촬영 실패: 준비 안 됨", 0, False)], 1, 1),
+        ([("Fatal error: Assertion failed", 0, False)], 1, 1),
+        ([(REMOVED_LOG, 1, False)], 0, 1),  # 일부만 찍힘: check 가 판정
+        ([(REMOVED_LOG, 0, True)], 1, 1),  # 시간 초과
+    ],
+)
+def test_ue_screens_capture_retries_only_device_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runs: list[tuple[str, int, bool]],
+    code: int,
+    attempts: int,
+) -> None:
+    repo, out = _screens_repo(tmp_path), tmp_path / "shots"
+    executable = tmp_path / "engine/Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"")
+    out.mkdir()
+    (out / "ue-attempt1.log").write_text("지난 실행", encoding="utf-8")
+    logs = [log for log, _, _ in runs]
+    timeouts: list[float] = []
+
+    def run(command: list[str], stdout: Path, timeout: float) -> bool:
+        log, shots, timed_out = runs.pop(0)
+        assert not (out / "ue.log").exists()
+        timeouts.append(timeout)
+        (out / "ue.log").write_text(log, encoding="utf-8")
+        stdout.write_text(f"stdout {len(timeouts)}", encoding="utf-8")
+        for index in range(shots):
+            _write_png(out / f"s{index}.png")
+        time.sleep(0.02)
+        return timed_out
+
+    monkeypatch.setattr(ue_screens, "run_process", run)
+    args = ["capture", "--repo", str(repo), "--out", str(out), "--timeout-minutes", "1"]
+    assert ue_screens.main([*args, "--engine", str(tmp_path / "engine")]) == code
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["attempts"] == attempts == len(timeouts)
+    assert not runs
+    assert captured.err.count("::warning") == attempts - 1
+    failed = {path.name for path in out.glob("ue-attempt*.log")}
+    assert failed == {f"ue-attempt{number}.log" for number in range(1, attempts)}
+    assert (out / "ue.log").read_text(encoding="utf-8") == logs[-1]
+    if attempts > 1:
+        assert timeouts[-1] < timeouts[0] <= 60  # 모든 시도가 제한 하나를 나눠 씀
+        assert (out / "ue-attempt1.log").read_text(encoding="utf-8") == logs[0]
+        assert (out / "stdout-attempt1.log").read_text(encoding="utf-8") == "stdout 1"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 컨테이너용 PowerShell 스크립트")
+@pytest.mark.parametrize(
+    ("first_log", "second_shot", "code", "retried"),
+    [
+        ("DXGI_ERROR_DEVICE_REMOVED", True, 0, True),
+        ("DXGI_ERROR_DEVICE_REMOVED", False, 23, True),
+        ("Fatal error", True, 23, False),
+    ],
+)
+def test_ue_screens_container_retry(
+    tmp_path: Path, first_log: str, second_shot: bool, code: int, retried: bool
+) -> None:
+    """엔진 자리에 cmd.exe 를 두고 컨테이너 스크립트를 실제로 실행."""
+    engine, out = tmp_path / "Engine", tmp_path / "out"
+    binaries = engine / "Binaries/Win64"
+    binaries.mkdir(parents=True)
+    out.mkdir()
+    shutil.copy(os.environ["COMSPEC"], binaries / "UnrealEditor-Cmd.exe")
+    lines = [
+        "@echo off",
+        f"if exist {tmp_path}\\ran goto second",
+        f"echo x> {tmp_path}\\ran",
+        f"echo {first_log}> {out}\\ue.log",
+        "exit 3",
+        ":second",
+        f"echo {first_log}> {out}\\ue.log",
+        *([f"echo x> {out}\\a.png"] if second_shot else []),
+        "exit 0",
+    ]
+    fake = tmp_path / "fake.cmd"
+    fake.write_text("\n".join(lines), encoding="utf-8")
+    source = (SCRIPTS_DIR / "ue_screens_container.ps1").read_text(encoding="utf-8-sig")
+    script = tmp_path / "capture.ps1"
+    source = source.replace("C:\\UnrealEngine\\Engine", str(engine))
+    # 이 PC 의 에디터가 띄운 캐시 서버를 기다리지 않게 함
+    source = source.replace("Get-Process zenserver", "Get-Process zenserver-test")
+    script.write_text(source, encoding="utf-8-sig")
+    values = {"ARGS": f"/c {fake}", "OUT": str(out), "MINUTES": "1", "TARGET": ""}
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, **{f"UE_SCREENS_{key}": value for key, value in values.items()}},
+        timeout=150,
+    )
+    assert done.returncode == code, done.stdout + done.stderr
+    assert ("RETRY" in done.stdout) == retried
+    assert (out / "ue-attempt1.log").exists() == retried
+    assert (out / "stdout-attempt1.log").exists() == retried
+
+
+def test_ue_screens_timeout_kills_only_own_tree(tmp_path: Path) -> None:
+    """시간 제한에 걸리면 자손까지 끝나고 남의 프로세스는 유지."""
+    child_pid = tmp_path / "child.pid"
+    idle = "import time; time.sleep(60)"
+    parent = (
+        "import pathlib, subprocess, sys, time;"
+        f"p = subprocess.Popen([sys.executable, '-c', {idle!r}]);"
+        f"pathlib.Path({str(child_pid)!r}).write_text(str(p.pid));"
+        "time.sleep(60)"
+    )
+    code = f"""
+import pathlib, subprocess, sys
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import psutil, ue_screens
+other = subprocess.Popen([sys.executable, "-c", {idle!r}])
+try:
+    log = pathlib.Path({str(tmp_path / "out.log")!r})
+    timed_out = ue_screens.run_process([sys.executable, "-c", {parent!r}], log, 5)
+    child = int(pathlib.Path({str(child_pid)!r}).read_text())
+    alive = psutil.pid_exists(child) and psutil.Process(child).status() != "zombie"
+    print(timed_out, alive, other.poll() is None)
+finally:
+    other.kill()
+"""
+    done = subprocess.run(
+        ["uv", "run", "--no-project", "--with", "psutil", "python", "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=90,
+    )
+    assert done.stdout.split() == ["True", "False", "True"], done.stderr
+
+
+def _cache(command: str, root: Path, work: Path, capsys: pytest.CaptureFixture[str]) -> Any:
+    args = [command, "--root", str(root), "--repo-name", "game", "--work", str(work)]
+    assert ue_screens_cache.main(args) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_ue_screens_cache_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, work = tmp_path / "cache", tmp_path / "work"
+    current = root / "screens-ddc/game"
+    assert _cache("restore", root, work, capsys)["hit"] is False
+    assert work.is_dir() and not root.exists()
+    (work / "Zen").mkdir()
+    (work / "Zen/a.bin").write_bytes(b"one")
+    assert _cache("save", root, work, capsys)["bytes"] == 3
+    (work / "Zen/a.bin").write_bytes(b"four")
+    _cache("save", root, work, capsys)
+    assert [path.name for path in current.parent.iterdir()] == ["game"]
+
+    # PR 이 사본을 고쳐도 원본 유지
+    copy = tmp_path / "pr"
+    assert _cache("restore", root, copy, capsys)["hit"] is True
+    (copy / "Zen/a.bin").write_bytes(b"bad")
+    assert (current / "Zen/a.bin").read_bytes() == b"four"
+
+    # 교체 도중 멈춰 .prev 만 남은 경우: 읽기는 옮기지 않고 사용, 저장은 복구
+    current.rename(current.with_name("game.prev"))
+    assert _cache("restore", root, copy, capsys)["hit"] is True
+    assert not current.exists()
+    _cache("save", root, copy, capsys)
+    assert [path.name for path in current.parent.iterdir()] == ["game"]
+
+
+def test_ue_screens_cache_locked_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, work = tmp_path / "cache", tmp_path / "work"
+    current = root / "screens-ddc/game"
+    current.mkdir(parents=True)
+    (current / "a").write_bytes(b"old")
+    failures = ["locked"] * 2
+
+    def copy(source: Path, target: Path) -> None:
+        shutil.copytree(source, target)
+        if failures:
+            raise PermissionError(failures.pop())
+
+    waits: list[float] = []
+    monkeypatch.setattr(ue_screens_cache, "sleep", waits.append)
+    monkeypatch.setattr(
+        ue_screens_cache, "shutil", Namespace(copytree=copy, rmtree=shutil.rmtree)
+    )
+    assert _cache("restore", root, work, capsys)["hit"] is True
+    assert len(waits) == 2
+
+    failures += ["locked"] * 3
+    assert _cache("restore", root, work, capsys)["hit"] is False
+    assert list(work.iterdir()) == []  # 반쯤 복사된 캐시를 남기지 않음
+
+    (work / "b").write_bytes(b"new")
+    failures += ["locked"] * 3
+    args = ["save", "--root", str(root), "--repo-name", "game", "--work", str(work)]
+    assert ue_screens_cache.main(args) == 1
+    assert (current / "a").read_bytes() == b"old"
+
+
+def test_ue_screens_cache_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, work = tmp_path / "cache", tmp_path / "work"
+    current = root / "screens-ddc/game"
+    current.mkdir(parents=True)
+    (current / "a").write_bytes(b"12345")
+    assert ue_screens_cache.restore(root, "game", work, fresh_over=4)["hit"] is False
+    assert ue_screens_cache.restore(root, "game", work, fresh_over=5)["hit"] is True
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    args = ["save", "--root", str(root), "--work", str(empty), "--repo-name"]
+    assert ue_screens_cache.main([*args, "game"]) == 1
+    assert (current / "a").exists()
+    with pytest.raises(SystemExit) as error:
+        ue_screens_cache.main([*args, "../x"])
+    assert error.value.code == 2
+
+
+def _head(repo: Path) -> str:
+    command = ["git", "-C", str(repo), "rev-parse", "HEAD"]
+    done = subprocess.run(command, capture_output=True, encoding="utf-8", check=True, timeout=30)
+    return done.stdout.strip()
+
+
+def _screen_notes(repo: Path, bodies: dict[int, str | None] | None = None) -> str:
+    head = _head(repo)
+
+    def gh(args: list[str]) -> str:
+        path = args[1]
+        if "/pulls/" in path:
+            return json.dumps({"body": (bodies or {})[int(path.rpartition("/")[2])]})
+        commits = [
+            {"sha": f"{number:040x}", "commit": {"message": f"feat: 화면 (#{number})"}}
+            for number in bodies or {}
+        ]
+        return json.dumps({"total_commits": len(commits), "commits": commits})
+
+    source = ue_release_notes.ScreenSource(repo, SCREENS)
+    return ue_release_notes.build_notes(
+        NOTES_REPO, "v0.2.0", "v0.1.0", head, "5.9", [WIN_ASSET], gh, screen_source=source
+    )
+
+
+def _tagged_repo(repo: Path, files: dict[str, str]) -> str:
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, files, "v0.1.0")
+    return _head(repo)
+
+
+def test_ue_release_notes_changed_screens(tmp_path: Path) -> None:
+    repo, folder = tmp_path / "app", SCREENS["baseline"]
+    titles = json.dumps({"01_main": "첫 | <화면>", "03_new": "새 창"}, ensure_ascii=False)
+    before = _tagged_repo(
+        repo,
+        {
+            f"{folder}/01_main.jpg": "a",
+            f"{folder}/02_same.jpg": "a",
+            f"{folder}/04_gone.jpg": "z",
+            SCREENS["titles"]: titles,
+        },
+    )
+    (repo / folder / "04_gone.jpg").unlink()
+    _commit(
+        repo,
+        {
+            f"{folder}/01_main.jpg": "b",
+            f"{folder}/03_new.jpg": "c",
+            f"{folder}/README.md": "d",
+            f"{folder}/sub/05_deep.jpg": "e",
+        },
+    )
+    extra = f"## 화면 비교\n**챔버**\n\n![이후]({IMAGE.format(ref='x', name='chamber')})"
+    notes = _screen_notes(repo, {1: extra})
+    section = notes.partition("## 화면 비교\n\n")[2].partition("\n\n## ")[0]
+    head = _head(repo)
+    url = f"https://github.com/{NOTES_REPO}/blob/{{}}/{folder}/{{}}.jpg?raw=true"
+    chamber = IMAGE.format(ref=f"{1:040x}", name="chamber")
+    assert section == (
+        "**첫 | &lt;화면>**\n\n| 이전 | 이후 |\n|---|---|\n"
+        f"| ![이전]({url.format(before, '01_main')}) | ![이후]({url.format(head, '01_main')}) |\n\n"
+        f"**새 창 (새 화면)**\n\n| 이후 |\n|---|\n| ![이후]({url.format(head, '03_new')}) |\n\n"
+        "없어진 화면: 04_gone\n\n"
+        f"**챔버 (#1)**\n\n![이후]({chamber})"
+    )
+
+
+def test_ue_release_notes_screen_limit_and_first_baseline(tmp_path: Path) -> None:
+    repo, folder = tmp_path / "app", SCREENS["baseline"]
+    _tagged_repo(repo, {"README.md": "x"})
+    first = {f"{folder}/s{index:02}.jpg": "a" for index in range(12)}
+    _commit(repo, first)
+    notes = _screen_notes(repo)
+    assert "기준 화면 12장 추가" in notes and "![" not in notes
+
+    _git(repo, "tag", "-f", "v0.1.0")
+    _commit(repo, dict.fromkeys(first, "b"))
+    section = "## 화면 비교\n**챔버**\n\n![이후](https://example.com/a.png)"
+    notes = _screen_notes(repo, {1: section})
+    assert notes.count("![이후]") == notes.count("![이전]") == ue_release_notes.MAX_COMPARISONS
+    assert "그 밖에 바뀐 화면: s10, s11" in notes
+    assert "챔버" not in notes
+
+
+def test_ue_release_notes_screen_failure_keeps_rest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    section = "## 화면 비교\n**챔버**\n\n![이후](https://example.com/a.png)"
+    repo = tmp_path / "missing"
+    source = ue_release_notes.ScreenSource(repo, SCREENS)
+    gh = _FakeGitHub(["feat: 화면 (#1)"], {1: section})
+    notes = ue_release_notes.build_notes(
+        NOTES_REPO, TAG, PREVIOUS, "HEADSHA", "5.9", [WIN_ASSET], gh, screen_source=source
+    )
+    assert "**챔버 (#1)**" in notes and "## 다운로드" in notes
+    assert "기준 화면 비교 실패" in capsys.readouterr().err

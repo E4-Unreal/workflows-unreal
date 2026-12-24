@@ -48,8 +48,9 @@ $start = @{
   ArgumentList           = $env:UE_SCREENS_ARGS
   RedirectStandardOutput = $stdout
 }
-# 두 시도가 시간 제한 하나를 나눠 씀
-foreach ($attempt in 1, 2) {
+# 모든 시도가 시간 제한 하나를 나눠 씀. 횟수는 ue_screens.py MAX_ATTEMPTS 와 같은 값
+$maxAttempts = 5
+foreach ($attempt in 1..$maxAttempts) {
   $process = Start-Process @start -PassThru -NoNewWindow
   $null = $process.Handle # 없으면 종료 코드를 읽지 못함
   while ($true) {
@@ -72,12 +73,12 @@ foreach ($attempt in 1, 2) {
     Start-Sleep -Seconds 2
     $waited += 2
   }
-  if ($attempt -eq 2 -or $shots -gt 0 -or $watch.Elapsed.TotalMinutes -ge $minutes) { break }
+  if ($attempt -eq $maxAttempts -or $shots -gt 0 -or $watch.Elapsed.TotalMinutes -ge $minutes) { break }
   # WARP 장치 제거로 한 장도 못 찍었을 때만 재시도. ue_screens.py run_capture 와 같은 조건
   if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'DEVICE_REMOVED|GPU crash detected' -Quiet)) { break }
   Write-Host 'RETRY WARP device removed'
   foreach ($file in $log, $stdout) {
-    Copy-Item $file ($file -replace '\.log$', '-attempt1.log')
+    Copy-Item $file ($file -replace '\.log$', "-attempt$attempt.log")
     Remove-Item $file -ErrorAction SilentlyContinue
   }
 }

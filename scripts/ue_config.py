@@ -35,8 +35,8 @@ SECTION_KEYS: dict[str, set[str]] = {
 }
 
 # 다른 화소가 이 비율을 넘으면 화면이 바뀐 것으로 판정 (ue_screens.py check)
-SCREENS_MAX_RATIO = 0.005  # 화면 전체
-SCREENS_MAX_TILE_RATIO = 0.5  # 가장 나쁜 32x32 칸
+SCREENS_MAX_RATIO = 0.0005  # 화면 전체
+SCREENS_MAX_TILE_RATIO = 0.1  # 가장 나쁜 32x32 칸
 
 SCREENS_MAP_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+")
 # `=`·따옴표는 엔진의 다른 명령행 인자로 읽힐 수 있어 제외

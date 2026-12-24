@@ -1626,7 +1626,8 @@ REMOVED_LOG = "LogD3D12RHI: Error: GPU crash detected:\n- Device 0 Removed: DXGI
     ("runs", "code", "attempts"),
     [
         ([(REMOVED_LOG, 0, False), ("정상", 2, False)], 0, 2),
-        ([(REMOVED_LOG, 0, False), (REMOVED_LOG, 0, False)], 1, 2),  # 두 번까지만
+        ([(REMOVED_LOG, 0, False)] * 4 + [("정상", 2, False)], 0, 5),
+        ([(REMOVED_LOG, 0, False)] * 5, 1, 5),  # 다섯 번까지만
         ([(REMOVED_LOG, 0, False), ("느림", 0, True)], 1, 2),
         ([("[HudCapture] 촬영 실패: 준비 안 됨", 0, False)], 1, 1),
         ([("Fatal error: Assertion failed", 0, False)], 1, 1),
@@ -1668,11 +1669,12 @@ def test_ue_screens_capture_retries_only_device_removed(
     captured = capsys.readouterr()
     assert json.loads(captured.out)["attempts"] == attempts == len(timeouts)
     assert not runs
-    assert ("::warning" in captured.err) == (attempts == 2)
-    assert (out / "ue-attempt1.log").exists() == (attempts == 2)
+    assert captured.err.count("::warning") == attempts - 1
+    failed = {path.name for path in out.glob("ue-attempt*.log")}
+    assert failed == {f"ue-attempt{number}.log" for number in range(1, attempts)}
     assert (out / "ue.log").read_text(encoding="utf-8") == logs[-1]
-    if attempts == 2:
-        assert timeouts[1] < timeouts[0] == 60  # 두 시도가 제한 하나를 나눠 씀
+    if attempts > 1:
+        assert timeouts[-1] < timeouts[0] <= 60  # 모든 시도가 제한 하나를 나눠 씀
         assert (out / "ue-attempt1.log").read_text(encoding="utf-8") == logs[0]
         assert (out / "stdout-attempt1.log").read_text(encoding="utf-8") == "stdout 1"
 

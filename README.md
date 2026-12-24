@@ -66,15 +66,15 @@ map = "/Game/Maps/L_Main"
 exec = "scalability 3,MyGame.CaptureScreens {out}"  # {out} 은 PNG 를 쓸 폴더
 baseline = "docs/ui/screens"
 titles = "docs/ui/screens/titles.json"  # {"01_main": "첫 화면"}
-max_ratio = 0.005      # 선택. 다른 화소의 전체 비율 한계
-max_tile_ratio = 0.5   # 선택. 가장 나쁜 32x32 칸의 비율 한계
+max_ratio = 0.0005     # 선택. 다른 화소의 전체 비율 한계
+max_tile_ratio = 0.1   # 선택. 가장 나쁜 32x32 칸의 비율 한계
 ```
 
 ## 기준 화면 검사
 
 `[screens]` 를 켜면 `test-win64` 가 자동화 테스트 뒤 GPU 없이(`-warp`) 게임 화면을 찍어 저장소의 기준 화면과 비교합니다. 다르거나, 찍히지 않은 장면이 있거나, 기준에 없는 장면이 있으면 검사가 실패해 병합되지 않습니다. 이전·지금·차이를 나란히 놓은 그림은 `Unreal-Screens-Win64` artifact 에 올립니다. 절이 없는 저장소에서는 아무것도 달라지지 않습니다.
 
-촬영 명령은 `{out}` 폴더에 `<장면>.png`(이름은 영문·숫자·`_`·`-`)를 쓰고 스스로 종료해야 하며, 준비가 되지 않으면 그림을 남기지 않아야 합니다. 엔진 종료 코드는 판정에 쓰지 않습니다. WARP 장치 제거(`DEVICE_REMOVED`)로 한 장도 찍지 못하고 끝난 때만 같은 시간 제한 안에서 한 번 다시 찍고, 첫 로그를 `ue-attempt1.log` 로 남기며 결과의 `attempts` 가 2가 됩니다.
+촬영 명령은 `{out}` 폴더에 `<장면>.png`(이름은 영문·숫자·`_`·`-`)를 쓰고 스스로 종료해야 하며, 준비가 되지 않으면 그림을 남기지 않아야 합니다. 엔진 종료 코드는 판정에 쓰지 않습니다. WARP 장치 제거(`DEVICE_REMOVED`)로 한 장도 찍지 못하고 끝난 때만 같은 시간 제한 안에서 다시 찍습니다(모두 5번까지, 엔진 시작 때 여섯 번에 한 번꼴로 나는 오류). 실패한 로그는 `ue-attempt<번호>.log` 로 남고 결과의 `attempts` 에 시도 횟수가 적힙니다.
 
 ```bash
 # 1. 에디터를 빌드한 뒤 빈 폴더에 촬영 (엔진은 .uproject 의 EngineAssociation 으로 찾음)

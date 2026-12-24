@@ -40,7 +40,8 @@ MAX_TITLES_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 64 * 1024 * 1024
 
 LOG_NAMES = ("ue.log", "stdout.log")
-FIRST_LOG_NAMES = ("ue-attempt1.log", "stdout-attempt1.log")  # 다시 촬영했을 때 첫 시도 로그
+# 엔진 시작 때 WARP 장치 제거가 여섯 번에 한 번꼴로 나 여러 번 시도. ue_screens_container.ps1 과 같은 값
+MAX_ATTEMPTS = 5
 DEVICE_REMOVED_RE = re.compile(rb"DEVICE_REMOVED|GPU crash detected")
 RESULT_NAME = "result.json"
 # 콘솔 명령은 공백·쉼표로 나뉘므로 출력 폴더에 쓸 수 없음
@@ -363,10 +364,20 @@ def _device_removed(out: Path) -> bool:
     return bool(DEVICE_REMOVED_RE.search(log))
 
 
-def _keep_first_logs(out: Path) -> None:
-    """첫 시도 로그 보관. 남은 자식 프로세스가 잡고 있어도 되도록 이동 대신 복사."""
-    for name, first in zip(LOG_NAMES, FIRST_LOG_NAMES):
-        shutil.copyfile(out / name, out / first)
+def _attempt_log(name: str, attempt: int) -> str:
+    """실패한 시도의 로그 이름 (ue.log, 1 → ue-attempt1.log)."""
+    return name.replace(".log", f"-attempt{attempt}.log")
+
+
+def _failed_attempts(out: Path) -> list[int]:
+    """로그가 남은 실패한 시도 번호."""
+    return [n for n in range(1, MAX_ATTEMPTS) if (out / _attempt_log(LOG_NAMES[0], n)).exists()]
+
+
+def _keep_attempt_logs(out: Path, attempt: int) -> None:
+    """실패한 시도의 로그 보관. 남은 자식 프로세스가 잡고 있어도 되도록 이동 대신 복사."""
+    for name in LOG_NAMES:
+        shutil.copyfile(out / name, out / _attempt_log(name, attempt))
         try:
             (out / name).unlink()
         except OSError:
@@ -374,18 +385,22 @@ def _keep_first_logs(out: Path) -> None:
 
 
 def run_capture(command: list[str], out: Path, timeout: float) -> tuple[bool, int]:
-    """촬영 실행 후 (시간 초과 여부, 시도 횟수) 반환. 장치 제거만 남은 시간 안에서 한 번 재시도."""
+    """촬영 실행 후 (시간 초과 여부, 시도 횟수) 반환. 장치 제거만 남은 시간 안에서 재시도."""
     deadline = time.monotonic() + timeout
-    for name in FIRST_LOG_NAMES:
-        (out / name).unlink(missing_ok=True)
-    if run_process(command, out / "stdout.log", timeout):
-        return True, 1
-    remaining = deadline - time.monotonic()
-    if remaining <= 0 or not _device_removed(out):
-        return False, 1
-    _keep_first_logs(out)
-    _annotate("warning", f"WARP 장치 제거로 다시 촬영, 첫 로그: {out / FIRST_LOG_NAMES[0]}")
-    return run_process(command, out / "stdout.log", remaining), 2
+    for attempt in range(1, MAX_ATTEMPTS):
+        for name in LOG_NAMES:
+            (out / _attempt_log(name, attempt)).unlink(missing_ok=True)
+    attempt = 1
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        if run_process(command, out / "stdout.log", remaining):
+            return True, attempt
+        if attempt == MAX_ATTEMPTS or time.monotonic() >= deadline or not _device_removed(out):
+            return False, attempt
+        _keep_attempt_logs(out, attempt)
+        log = out / _attempt_log(LOG_NAMES[0], attempt)
+        _annotate("warning", f"WARP 장치 제거로 다시 촬영, 실패한 로그: {log}")
+        attempt += 1
 
 
 # --- 하위 명령 ---
@@ -491,7 +506,8 @@ def _prepare_report(report: Path, shots: Path, baseline: Path) -> None:
 
 def _copy_logs(shots: Path, report: Path) -> None:
     """엔진 로그를 결과 폴더로 복사. 컨테이너가 쓴 폴더를 그대로 올리지 않기 위한 처리."""
-    for name in (*LOG_NAMES, *FIRST_LOG_NAMES):
+    failed = [_attempt_log(name, n) for n in _failed_attempts(shots) for name in LOG_NAMES]
+    for name in (*LOG_NAMES, *failed):
         try:
             (report / name).write_bytes(read_file(shots / name, MAX_LOG_BYTES))
         except FileNotFoundError:
@@ -509,7 +525,7 @@ def render_summary(result: dict[str, Any]) -> str:
     failed = [scene for scene in result["scenes"] if scene["status"] != "same"]
     lines = ["## 기준 화면 검사", ""]
     if result["attempts"] > 1:
-        lines += ["WARP 장치 제거로 한 번 다시 촬영 (첫 로그: `ue-attempt1.log`)", ""]
+        lines += [f"WARP 장치 제거로 {result['attempts']}번째 시도에서 촬영 (실패한 로그: `ue-attempt*.log`)", ""]
     if not result["scenes"]:
         return "\n".join([*lines, "기준 화면과 촬영한 화면이 모두 없음", ""])
     lines += [f"장면 {len(result['scenes'])}개 중 {len(failed)}개 다름", ""]
@@ -550,7 +566,7 @@ def command_check(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     result = {
         "ok": ok,
         "failed": failed,
-        "attempts": 2 if (args.shots / FIRST_LOG_NAMES[0]).exists() else 1,
+        "attempts": len(_failed_attempts(args.shots)) + 1,
         "max_ratio": screens["max_ratio"],
         "max_tile_ratio": screens["max_tile_ratio"],
         "scenes": scenes,

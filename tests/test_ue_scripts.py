@@ -411,7 +411,7 @@ class _FakeGitHub:
         if path == "commits":
             assert params["sha"] == "HEADSHA"
             return json.dumps(self.commits[::-1][window])
-        assert path == f"compare/{PREVIOUS}...HEADSHA"
+        assert path == "compare/aaaaaaa...HEADSHA"  # 개발판 태그는 정리 때 삭제
         return json.dumps({"total_commits": len(self.commits), "commits": self.commits[window]})
 
 
@@ -479,7 +479,7 @@ def test_ue_release_notes_full_page() -> None:
 - #8 perf: 계산 간격 확대 (`0000000`)
 - #7 feat(ui): 패널 (`0000000`)
 
-이전 판과 비교: [{PREVIOUS}...{TAG}](https://github.com/{NOTES_REPO}/compare/{PREVIOUS}...{TAG})
+이전 판과 비교: [{PREVIOUS}...{TAG}](https://github.com/{NOTES_REPO}/compare/aaaaaaa...bbbbbbb)
 
 {DOWNLOADS}"""
 
@@ -565,6 +565,11 @@ def test_ue_release_notes_reads_all_compare_pages() -> None:
     assert "- 처음 (#1)" in notes
     assert "- 마지막 (#2)" in notes
     assert sum("compare/" in call for call in gh.calls) == 3
+
+
+def test_ue_release_notes_compare_keeps_release_tags() -> None:
+    assert ue_release_notes._compare_ref("v0.2.0") == "v0.2.0"
+    assert ue_release_notes._compare_ref("dev-0.2.0.dev3-gabc1234") == "abc1234"
 
 
 def test_ue_release_notes_first_release_lists_titles_only() -> None:

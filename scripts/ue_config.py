@@ -31,12 +31,13 @@ SECTION_KEYS: dict[str, set[str]] = {
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
-    "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio"},
+    "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
 }
 
 # 다른 화소가 이 비율을 넘으면 화면이 바뀐 것으로 판정 (ue_screens.py check)
 SCREENS_MAX_RATIO = 0.0005  # 화면 전체
 SCREENS_MAX_TILE_RATIO = 0.1  # 가장 나쁜 32x32 칸
+SCREENS_MAX_STRONG_TILE_RATIO = 0.02  # 세게 바뀐 화소만 센 칸. 글자 획 하나의 변화 검출
 
 SCREENS_MAP_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+")
 # `=`·따옴표는 엔진의 다른 명령행 인자로 읽힐 수 있어 제외
@@ -163,6 +164,10 @@ def _screens(raw: dict[str, Any], ci_targets: list[str]) -> dict[str, Any]:
         ),
         "max_tile_ratio": _require_ratio(
             screens.get("max_tile_ratio", SCREENS_MAX_TILE_RATIO), "screens.max_tile_ratio"
+        ),
+        "max_strong_tile_ratio": _require_ratio(
+            screens.get("max_strong_tile_ratio", SCREENS_MAX_STRONG_TILE_RATIO),
+            "screens.max_strong_tile_ratio",
         ),
     }
 

@@ -68,6 +68,7 @@ baseline = "docs/ui/screens"
 titles = "docs/ui/screens/titles.json"  # {"01_main": "첫 화면"}
 max_ratio = 0.0005     # 선택. 다른 화소의 전체 비율 한계
 max_tile_ratio = 0.1   # 선택. 가장 나쁜 32x32 칸의 비율 한계
+max_strong_tile_ratio = 0.02  # 선택. 채널 차가 32 를 넘는 화소만 센 칸의 비율 한계 (글자 획 하나)
 ```
 
 ## 기준 화면 검사

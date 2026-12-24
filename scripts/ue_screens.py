@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from PIL import Image
 
 LUMA_THRESHOLD = 16  # 채널별 밝기 차가 이 값을 넘으면 다른 화소
+STRONG_THRESHOLD = 32  # 이 값을 넘으면 세게 바뀐 화소. 3D 배경의 흔들림은 대부분 이보다 약함
 TILE = 32
 JPEG_QUALITY = 88
 PANEL_WIDTH = 1280
@@ -64,6 +65,7 @@ class Difference(NamedTuple):
 
     ratio: float  # 다른 화소의 전체 비율
     tile_ratio: float  # 가장 나쁜 칸의 비율
+    strong_tile_ratio: float  # 세게 바뀐 화소만 센 가장 나쁜 칸의 비율
     tile: tuple[int, int]  # 그 칸의 왼쪽 위 화소 좌표
 
 
@@ -188,27 +190,36 @@ def _load(path: Path, image_format: str) -> Image.Image:
         raise ScreensError(f"{path.name} 그림 읽기 실패: {exc}") from exc
 
 
-def _changed_mask(before: Image.Image, after: Image.Image) -> Image.Image:
+def _changed_mask(
+    before: Image.Image, after: Image.Image, threshold: int = LUMA_THRESHOLD
+) -> Image.Image:
     from PIL import ImageChops
 
     red, green, blue = ImageChops.difference(before, after).split()
     # 밝기가 같은 색 변화도 잡도록 채널 중 가장 큰 차이 사용
     largest = ImageChops.lighter(ImageChops.lighter(red, green), blue)
-    return largest.point([255 if value > LUMA_THRESHOLD else 0 for value in range(256)])
+    return largest.point([255 if value > threshold else 0 for value in range(256)])
 
 
-def compare_images(before: Image.Image, after: Image.Image) -> Difference:
-    """전체 비율과 가장 나쁜 칸의 비율 계산. 크기가 다르면 모두 다른 것으로 취급."""
-    if before.size != after.size:
-        return Difference(1.0, 1.0, (0, 0))
-    mask = _changed_mask(before, after)
-    ratio = mask.histogram()[255] / (mask.width * mask.height)
+def _worst_tile(mask: Image.Image) -> tuple[float, tuple[int, int]]:
+    """다른 화소의 비율이 가장 높은 칸의 비율과 위치."""
     tiles = mask.convert("F").reduce(TILE)  # 가장자리 칸은 남은 화소만으로 평균
     values = tiles.tobytes()
     ratios = memoryview(values).cast("f")
     index = max(range(len(ratios)), key=ratios.__getitem__)
     row, column = divmod(index, tiles.width)
-    return Difference(ratio, ratios[index] / 255, (column * TILE, row * TILE))
+    return ratios[index] / 255, (column * TILE, row * TILE)
+
+
+def compare_images(before: Image.Image, after: Image.Image) -> Difference:
+    """전체 비율과 가장 나쁜 칸의 비율들 계산. 크기가 다르면 모두 다른 것으로 취급."""
+    if before.size != after.size:
+        return Difference(1.0, 1.0, 1.0, (0, 0))
+    mask = _changed_mask(before, after)
+    ratio = mask.histogram()[255] / (mask.width * mask.height)
+    tile_ratio, tile = _worst_tile(mask)
+    strong_ratio, strong_tile = _worst_tile(_changed_mask(before, after, STRONG_THRESHOLD))
+    return Difference(ratio, tile_ratio, strong_ratio, strong_tile if strong_ratio else tile)
 
 
 def _panel(image: Image.Image) -> Image.Image:
@@ -480,11 +491,13 @@ def _check_scene(
         changed = (
             difference.ratio > screens["max_ratio"]
             or difference.tile_ratio > screens["max_tile_ratio"]
+            or difference.strong_tile_ratio > screens["max_strong_tile_ratio"]
         )
         scene |= {
             "status": "changed" if changed else "same",
             "ratio": round(difference.ratio, 6),
             "worst_tile_ratio": round(difference.tile_ratio, 6),
+            "worst_strong_tile_ratio": round(difference.strong_tile_ratio, 6),
             "worst_tile": list(difference.tile),
         }
     if scene["status"] != "same":
@@ -569,6 +582,7 @@ def command_check(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         "attempts": len(_failed_attempts(args.shots)) + 1,
         "max_ratio": screens["max_ratio"],
         "max_tile_ratio": screens["max_tile_ratio"],
+        "max_strong_tile_ratio": screens["max_strong_tile_ratio"],
         "scenes": scenes,
         "report": str(args.report),
     }

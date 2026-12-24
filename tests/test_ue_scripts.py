@@ -1314,6 +1314,7 @@ def test_ue_config_screens_section() -> None:
         **SCREENS,
         "max_ratio": ue_config.SCREENS_MAX_RATIO,
         "max_tile_ratio": ue_config.SCREENS_MAX_TILE_RATIO,
+        "max_strong_tile_ratio": ue_config.SCREENS_MAX_STRONG_TILE_RATIO,
     }
     limits = {"max_ratio": 0, "max_tile_ratio": 0.1}
     config = ue_config.parse_config({**SCREENS_RAW, "screens": {**SCREENS, **limits}})
@@ -1371,6 +1372,7 @@ def test_ue_config_without_screens_keeps_output(
         ({"exec": "Capture {out} {out}"}, "screens.exec"),
         ({"max_ratio": 1}, "screens.max_ratio"),
         ({"max_tile_ratio": True}, "screens.max_tile_ratio"),
+        ({"max_strong_tile_ratio": 2}, "screens.max_strong_tile_ratio"),
         ({"extra": 1}, "허용되지 않은 키"),
     ],
 )
@@ -1523,6 +1525,30 @@ def test_ue_screens_tile_limit_catches_small_change(tmp_path: Path) -> None:
     assert scene["ratio"] < result["max_ratio"]
     assert scene["worst_tile_ratio"] == 1.0
     assert scene["worst_tile"] == [1888, 1056]
+
+
+@pytest.mark.parametrize(
+    ("size", "step", "code"),
+    [
+        ((6, 6), 120, 1),  # 글자 획 하나: 칸의 3.5% 지만 셈
+        ((8, 8), 24, 0),  # 3D 배경의 흔들림: 넓어도 약함
+        ((3, 3), 120, 0),  # 세도 아주 작음
+    ],
+)
+def test_ue_screens_separates_glyph_from_jitter(
+    tmp_path: Path, size: tuple[int, int], step: int, code: int
+) -> None:
+    repo, shots, report = _screens_repo(tmp_path), tmp_path / "shots", tmp_path / "report"
+    base, box = (60, 60, 60), (72, 72, *size)
+    _write_png(shots / "a.png", {(0, 0, 640, 480): base}, size=(640, 480))
+    assert _screens("accept", repo, "a", "--shots", shots).returncode == 0
+    changed = tuple(value + step for value in base)
+    _write_png(shots / "a.png", {(0, 0, 640, 480): base, box: changed}, size=(640, 480))
+    result = _check_screens(repo, shots, report)
+    scene = result[1]["scenes"][0]
+    assert result[0] == code, scene
+    assert scene["ratio"] < result[1]["max_ratio"]
+    assert scene["worst_tile_ratio"] < result[1]["max_tile_ratio"]
 
 
 def test_ue_screens_check_fails_on_unusable_input(tmp_path: Path) -> None:

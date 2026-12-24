@@ -41,7 +41,7 @@ MAX_TITLES_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 64 * 1024 * 1024
 
 LOG_NAMES = ("ue.log", "stdout.log")
-# 엔진 시작 때 WARP 장치 제거가 여섯 번에 한 번꼴로 나 여러 번 시도. ue_screens_container.ps1 과 같은 값
+# WARP 장치 제거가 여섯 번에 한 번꼴로 나(대부분 엔진 시작 때) 여러 번 시도. ue_screens_container.ps1 과 같은 값
 MAX_ATTEMPTS = 5
 DEVICE_REMOVED_RE = re.compile(rb"DEVICE_REMOVED|GPU crash detected")
 RESULT_NAME = "result.json"
@@ -365,9 +365,7 @@ def run_process(command: list[str], stdout: Path, timeout: float) -> bool:
 
 
 def _device_removed(out: Path) -> bool:
-    """PNG 없이 WARP 장치 제거로 끝난 촬영인지 로그로 판정."""
-    if list_scenes(out, ".png"):
-        return False
+    """WARP 장치 제거로 끊긴 촬영인지 로그로 판정."""
     try:
         log = read_file(out / "ue.log", MAX_LOG_BYTES)
     except (ScreensError, OSError):
@@ -385,8 +383,10 @@ def _failed_attempts(out: Path) -> list[int]:
     return [n for n in range(1, MAX_ATTEMPTS) if (out / _attempt_log(LOG_NAMES[0], n)).exists()]
 
 
-def _keep_attempt_logs(out: Path, attempt: int) -> None:
-    """실패한 시도의 로그 보관. 남은 자식 프로세스가 잡고 있어도 되도록 이동 대신 복사."""
+def _clear_attempt(out: Path, attempt: int) -> None:
+    """찍다 만 PNG 를 지우고 실패한 시도의 로그 보관. 남은 자식 프로세스가 잡고 있어도 되도록 이동 대신 복사."""
+    for shot in list_scenes(out, ".png").values():
+        shot.unlink()
     for name in LOG_NAMES:
         shutil.copyfile(out / name, out / _attempt_log(name, attempt))
         try:
@@ -408,7 +408,7 @@ def run_capture(command: list[str], out: Path, timeout: float) -> tuple[bool, in
             return True, attempt
         if attempt == MAX_ATTEMPTS or time.monotonic() >= deadline or not _device_removed(out):
             return False, attempt
-        _keep_attempt_logs(out, attempt)
+        _clear_attempt(out, attempt)
         log = out / _attempt_log(LOG_NAMES[0], attempt)
         _annotate("warning", f"WARP 장치 제거로 다시 촬영, 실패한 로그: {log}")
         attempt += 1

@@ -44,6 +44,6 @@ docker rm -f $name *> $null
 $code = $LASTEXITCODE
 $failed = @(Get-ChildItem $out -Filter "ue-attempt*.log").Count
 if ($failed -gt 0) {
-  Write-Host "::warning title=ue_screens::WARP 장치 제거로 $failed 번 다시 촬영 (실패한 로그: ue-attempt*.log)"
+  Write-Host "::warning title=ue_screens::엔진이 도중에 끊겨 $failed 번 다시 촬영 (실패한 로그: ue-attempt*.log)"
 }
 exit $code

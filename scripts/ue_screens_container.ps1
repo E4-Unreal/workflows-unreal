@@ -74,9 +74,12 @@ foreach ($attempt in 1..$maxAttempts) {
     $waited += 2
   }
   if ($attempt -eq $maxAttempts -or $watch.Elapsed.TotalMinutes -ge $minutes) { break }
-  # WARP 장치 제거로 끊겼을 때만 처음부터 재시도. ue_screens.py run_capture 와 같은 조건
-  if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'DEVICE_REMOVED|GPU crash detected' -Quiet)) { break }
-  Write-Host 'RETRY WARP device removed'
+  # WARP 장치 제거로 끊겼거나 종료 기록 없이 끊겼을 때만 처음부터 재시도. ue_screens.py 와 같은 조건
+  if (-not (Test-Path $log)) { break }
+  $removed = Select-String -Path $log -Pattern 'DEVICE_REMOVED|GPU crash detected' -CaseSensitive -Quiet
+  $ended = Select-String -Path $log -Pattern 'RequestExit|Fatal error|Assertion failed|Critical error|Unhandled Exception|Log file closed' -CaseSensitive -Quiet
+  if ($ended -and -not $removed) { break }
+  Write-Host "RETRY $(if ($removed) { 'WARP device removed' } else { 'log cut off' })"
   Remove-Item (Join-Path $env:UE_SCREENS_OUT '*.png')
   foreach ($file in $log, $stdout) {
     Copy-Item $file ($file -replace '\.log$', "-attempt$attempt.log")

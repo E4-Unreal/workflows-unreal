@@ -1618,7 +1618,7 @@ def test_ue_screens_engine_args(
         "C:\\workspace\\A.uproject /Game/Maps/L_Main -game -warp -RenderOffscreen -unattended"
         " -nosplash -nosound -windowed -ResX=1920 -ResY=1080 -ForceRes"
         " -dpcvars=r.AntiAliasingMethod=2,r.Nanite=0 -UseFixedTimeStep -FPS=30"
-        ' -abslog=C:\\shots\\ue.log "-ExecCmds=scalability 3,Game.Capture C:/shots ko"'
+        ' -forcelogflush -abslog=C:\\shots\\ue.log "-ExecCmds=scalability 3,Game.Capture C:/shots ko"'
     )
     for out in ("C:/my shots", 'C:/a"b', "C:/a,quit"):
         assert ue_screens.main([*base, "--out", out]) == 1
@@ -1646,23 +1646,27 @@ def test_ue_screens_capture_refuses_stale_shots(
 
 
 REMOVED_LOG = "LogD3D12RHI: Error: GPU crash detected:\n- Device 0 Removed: DXGI_ERROR_DEVICE_REMOVED"
+ENDED_LOG = "LogWindows: FPlatformMisc::RequestExit(0, <NoCallSiteInfo>)"
+CUT_LOG = "LogMeshUtilities: Finished distance field build"
 
 
 @pytest.mark.parametrize(
     ("runs", "code", "attempts"),
     [
-        ([(REMOVED_LOG, 0, False), ("정상", 2, False)], 0, 2),
-        ([(REMOVED_LOG, 0, False)] * 4 + [("정상", 2, False)], 0, 5),
+        ([(REMOVED_LOG, 0, False), (ENDED_LOG, 2, False)], 0, 2),
+        ([(REMOVED_LOG, 0, False)] * 4 + [(ENDED_LOG, 2, False)], 0, 5),
         ([(REMOVED_LOG, 0, False)] * 5, 1, 5),  # 다섯 번까지만
         ([(REMOVED_LOG, 0, False), ("느림", 0, True)], 1, 2),
-        ([("[HudCapture] 촬영 실패: 준비 안 됨", 0, False)], 1, 1),
+        ([("[HudCapture] 촬영 실패: 준비 안 됨\n" + ENDED_LOG, 0, False)], 1, 1),
         ([("Fatal error: Assertion failed", 0, False)], 1, 1),
-        ([(REMOVED_LOG, 2, False), ("정상", 1, False)], 0, 2),  # 찍다 끊기면 처음부터
+        ([(REMOVED_LOG, 2, False), (ENDED_LOG, 1, False)], 0, 2),  # 찍다 끊기면 처음부터
         ([("Fatal error", 1, False)], 0, 1),  # 다른 이유로 일부만 찍힘: check 가 판정
         ([(REMOVED_LOG, 0, True)], 1, 1),  # 시간 초과
+        ([(CUT_LOG, 0, False), (ENDED_LOG, 2, False)], 0, 2),  # 이유를 못 남기고 끊김
+        ([(CUT_LOG, 0, False)] * 5, 1, 5),
     ],
 )
-def test_ue_screens_capture_retries_only_device_removed(
+def test_ue_screens_capture_retries_only_interrupted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1715,6 +1719,8 @@ def test_ue_screens_capture_retries_only_device_removed(
         ("DXGI_ERROR_DEVICE_REMOVED", False, True, 0, True),
         ("DXGI_ERROR_DEVICE_REMOVED", True, True, 0, True),
         ("DXGI_ERROR_DEVICE_REMOVED", False, False, 23, True),
+        ("Finished distance field build", False, True, 0, True),
+        ("RequestExit", False, True, 23, False),
         ("Fatal error", False, True, 23, False),
         ("Fatal error", True, True, 0, False),
     ],

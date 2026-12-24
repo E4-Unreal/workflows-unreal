@@ -33,10 +33,14 @@ sequenceDiagram
       Build->>Notes: 태그·파일 정보
       Notes->>GH: 커밋 비교·PR 본문 조회
       GH-->>Notes: 릴리즈 노트·화면 비교
+      Notes->>Notes: 바뀐 기준 화면 조회([screens])
       Notes-->>GH: 본문 발행 (제목=TAG)
     opt 개발판(dev)
       GH->>MinIO: keep_dev 초과 객체 삭제
       GH->>GH: 초과 Release·태그 삭제
+    end
+    opt [screens] 설정 (기본 브랜치)
+      GH->>Build: 발행 뒤 화면 촬영 셰이더 캐시 갱신
     end
   end
 ```

@@ -21,6 +21,9 @@ sequenceDiagram
   PR->>Test: base+head 머지·LFS·서브모듈
   Test->>Test: 컴파일·NullRHI 테스트
     Test->>Proof: 통과 키 저장
+  opt [screens] 설정 (win64)
+    Test->>Test: 화면 촬영·기준 화면 비교
+  end
   Test-->>PR: JUnit 리포트·요약
   PR->>Merge: App 토큰 squash 병합
   alt main 먼저 이동

@@ -41,6 +41,8 @@ HIDDEN_RE = re.compile(
 )
 CODE_OR_LT_RE = re.compile(rf"(?P<code>{CODE_SPAN})|<")
 
+SCENE_FILE_RE = re.compile(r"(?P<name>[A-Za-z0-9_-]+)\.jpg")
+
 GhRunner = Callable[[list[str]], str]
 
 
@@ -59,6 +61,23 @@ class Asset(NamedTuple):
     filename: str
     sha256: str
     url: str
+
+
+class ScreenSource(NamedTuple):
+    """기준 화면을 찾을 저장소 체크아웃과 ue.toml [screens] 설정."""
+
+    repo_dir: Path
+    settings: dict[str, Any]
+
+
+class ScreenChanges(NamedTuple):
+    """두 판 사이의 기준 화면 변화."""
+
+    blocks: list[str]
+    shown: int  # 사진을 실은 장면 수
+
+
+NO_SCREENS = ScreenChanges([], 0)
 
 
 def _utf8_streams() -> None:
@@ -227,8 +246,103 @@ def comparison_block(pr: PullRequest, section: str, limit: int) -> tuple[str, in
     return "\n".join(lines).strip(), count
 
 
+def _git(repo_dir: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    ).stdout
+
+
+def _scene_titles(repo_dir: Path, sha: str, path: str) -> dict[str, str]:
+    """장면 제목. 읽지 못하면 장면 이름으로 대신하도록 빈 값."""
+    try:
+        titles = json.loads(_git(repo_dir, "show", f"{sha}:{path}"))
+        return {str(name): " ".join(str(title).split()) for name, title in titles.items()}
+    except (subprocess.SubprocessError, OSError, ValueError, AttributeError) as exc:
+        _warn(f"장면 제목 조회 실패, 장면 이름으로 대체: {_reason(exc)}")
+        return {}
+
+
+def screen_changes(repo: str, previous_tag: str, sha: str, source: ScreenSource) -> ScreenChanges:
+    """이전 판과 이번 커밋 사이에 바뀐 기준 화면을 이전·이후로 정리."""
+    root, baseline = source.repo_dir, source.settings["baseline"]
+
+    def commit(ref: str) -> str:
+        return _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
+
+    def scenes_at(ref: str) -> list[str]:
+        paths = _git(root, "ls-tree", "-z", "--name-only", ref, "--", f"{baseline}/").split("\0")
+        return [m["name"] for path in paths if (m := SCENE_FILE_RE.fullmatch(Path(path).name))]
+
+    after = commit(sha)
+    before = commit(_compare_ref(previous_tag)) if previous_tag else ""
+    if not before or not scenes_at(before):
+        count = len(scenes_at(after))
+        return ScreenChanges([f"기준 화면 {count}장 추가"], 0) if count else NO_SCREENS
+
+    # Compare API 는 파일 300개에서 잘려 git 으로 조회
+    fields = _git(
+        root, "diff", "--name-status", "--no-renames", "-z", before, after, "--", f"{baseline}/"
+    ).split("\0")
+    changes: dict[str, list[str]] = {"M": [], "A": [], "D": []}
+    for status, path in zip(fields[::2], fields[1::2]):
+        folder, _, filename = path.rpartition("/")
+        match = SCENE_FILE_RE.fullmatch(filename)
+        if folder == baseline and match and status in changes:
+            changes[status].append(match["name"])
+    if not any(changes.values()):
+        return NO_SCREENS
+
+    titles = _scene_titles(root, after, source.settings["titles"])
+
+    def label(name: str) -> str:
+        return _escape_html(titles.get(name) or name)
+
+    def image(alt: str, ref: str, name: str) -> str:
+        return f"![{alt}](https://github.com/{repo}/blob/{ref}/{baseline}/{name}.jpg?raw=true)"
+
+    pictured = sorted([(name, "M") for name in changes["M"]] + [(n, "A") for n in changes["A"]])
+    blocks = []
+    for name, status in pictured[:MAX_COMPARISONS]:
+        if status == "M":
+            header, cells = "| 이전 | 이후 |\n|---|---|", [image("이전", before, name)]
+        else:
+            header, cells = "| 이후 |\n|---|", []
+        cells.append(image("이후", after, name))
+        suffix = "" if status == "M" else " (새 화면)"
+        blocks.append(f"**{label(name)}{suffix}**\n\n{header}\n| {' | '.join(cells)} |")
+    rest = [label(name) for name, _ in pictured[MAX_COMPARISONS:]]
+    if rest:
+        blocks.append(f"그 밖에 바뀐 화면: {', '.join(rest)}")
+    if changes["D"]:
+        blocks.append(f"없어진 화면: {', '.join(label(name) for name in changes['D'])}")
+    return ScreenChanges(blocks, min(len(pictured), MAX_COMPARISONS))
+
+
+def _find_screens(
+    repo: str, previous_tag: str, sha: str, source: ScreenSource | None
+) -> ScreenChanges:
+    """기준 화면 변화. 조회에 실패하면 나머지 본문만 발행."""
+    if source is None:
+        return NO_SCREENS
+    try:
+        return screen_changes(repo, previous_tag, sha, source)
+    except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
+        _warn(f"기준 화면 비교 실패, 화면 없이 발행: {_reason(exc)}")
+        return NO_SCREENS
+
+
 def render_changes(
-    repo: str, prs: list[PullRequest], bodies: dict[int, str], *, titles_only: bool
+    repo: str,
+    prs: list[PullRequest],
+    bodies: dict[int, str],
+    *,
+    titles_only: bool,
+    screens: ScreenChanges = NO_SCREENS,
 ) -> str:
     """변경 내용·화면 비교·포함된 PR 절 생성."""
     grouped: dict[str, list[str]] = {category: [] for category in CATEGORIES}
@@ -242,8 +356,8 @@ def render_changes(
             suffix = "" if text.endswith(f"(#{pr.number})") else f" (#{pr.number})"
             grouped[category].append(f"- {_escape_html(text)}{suffix}")
 
-    comparisons: list[str] = []
-    remaining = MAX_COMPARISONS
+    comparisons = list(screens.blocks)
+    remaining = MAX_COMPARISONS - screens.shown
     for pr in prs:
         if not remaining:
             break
@@ -282,12 +396,14 @@ def build_notes(
     engine_version: str,
     assets: list[Asset],
     gh: GhRunner = _run_gh,
+    screen_source: ScreenSource | None = None,
 ) -> str:
     """Release 본문 생성. 조회에 실패해도 다운로드 절은 항상 포함."""
     downloads = render_downloads(engine_version, assets) + "\n"
     try:
         prs = pull_requests(fetch_commits(repo, previous_tag, sha, gh))
         bodies = fetch_bodies(repo, prs[:MAX_PR_QUERIES], gh)
+        screens = _find_screens(repo, previous_tag, sha, screen_source)
         compare = ""
         if previous_tag:
             refs = f"{_compare_ref(previous_tag)}...{_compare_ref(tag)}"
@@ -297,7 +413,7 @@ def build_notes(
         for titles_only in (False, True):
             if not titles_only and len(prs) > MAX_DETAILED_PRS:
                 continue
-            changes = render_changes(repo, prs, bodies, titles_only=titles_only)
+            changes = render_changes(repo, prs, bodies, titles_only=titles_only, screens=screens)
             notes = "\n\n".join(part for part in (changes, compare, downloads) if part)
             if len(notes) <= MAX_BODY_CHARS:
                 return notes
@@ -306,6 +422,13 @@ def build_notes(
     except Exception as exc:  # noqa: BLE001 - 변경 내용 문제로 빌드 끝난 판의 발행 중단 방지
         _warn(f"변경 내용 생성 실패, 다운로드 절만 발행: {_reason(exc)}")
         return downloads
+
+
+def _screens_argument(value: str) -> dict[str, Any]:
+    screens = json.loads(value)
+    if not isinstance(screens, dict) or not {"baseline", "titles"} <= set(screens):
+        raise argparse.ArgumentTypeError("baseline·titles 가 있는 JSON 객체 필요")
+    return screens
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -332,6 +455,17 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("PLATFORM", "FILE", "SHA256", "URL"),
         help="다운로드 파일 (반복 가능)",
     )
+    parser.add_argument(
+        "--screens",
+        type=_screens_argument,
+        help="ue_config.py 출력의 screens 객체 JSON (있으면 바뀐 기준 화면 포함)",
+    )
+    parser.add_argument(
+        "--screens-repo",
+        type=Path,
+        default=Path("."),
+        help="기준 화면을 찾을 전체 이력 체크아웃",
+    )
     parser.add_argument("--output", type=Path, required=True, help="본문을 쓸 파일 경로")
     return parser
 
@@ -347,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         args.sha,
         args.engine_version,
         [Asset(*values) for values in args.asset],
+        screen_source=ScreenSource(args.screens_repo, args.screens) if args.screens else None,
     )
     try:
         args.output.write_bytes(notes.encode("utf-8"))

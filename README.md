@@ -18,6 +18,9 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드·이전 판 태그 결정 |
 | `scripts/ue_release_notes.py` | 이전 판 이후 병합된 PR 의 릴리즈 노트·화면 비교를 모아 Release 본문 생성 |
+| `scripts/ue_screens.py` | 게임 화면 촬영(`capture`)·기준 화면 비교(`check`)·교체(`accept`), 엔진 촬영 인자 정의 (`[screens]` 저장소만) |
+| `scripts/ue_screens_cache.py` | 화면 촬영용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`) |
+| `scripts/ue_screens_run.ps1`, `scripts/ue_screens_container.ps1` | 러너에서 촬영 컨테이너 실행, 컨테이너 안 촬영 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
 | `scripts/ue_test_proof.py` | PR 테스트 통과 기록 저장(`record`)·배포 전 조회(`check`) |
 | `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·개발판 정리 |
@@ -56,7 +59,34 @@ windows_cache_root = "D:\\ue-cache"
 light = "arc-linux-low"
 linux = "arc-linux-xlarge"
 windows = "vm-windows-xlarge"
+
+# 선택. 있으면 PR 마다 화면을 찍어 기준 화면과 비교 (ci.targets 에 "Win64" 필요)
+[screens]
+map = "/Game/Maps/L_Main"
+exec = "scalability 3,MyGame.CaptureScreens {out}"  # {out} 은 PNG 를 쓸 폴더
+baseline = "docs/ui/screens"
+titles = "docs/ui/screens/titles.json"  # {"01_main": "첫 화면"}
+max_ratio = 0.005      # 선택. 다른 화소의 전체 비율 한계
+max_tile_ratio = 0.5   # 선택. 가장 나쁜 32x32 칸의 비율 한계
 ```
+
+## 기준 화면 검사
+
+`[screens]` 를 켜면 `test-win64` 가 자동화 테스트 뒤 GPU 없이(`-warp`) 게임 화면을 찍어 저장소의 기준 화면과 비교합니다. 다르거나, 찍히지 않은 장면이 있거나, 기준에 없는 장면이 있으면 검사가 실패해 병합되지 않습니다. 이전·지금·차이를 나란히 놓은 그림은 `Unreal-Screens-Win64` artifact 에 올립니다. 절이 없는 저장소에서는 아무것도 달라지지 않습니다.
+
+촬영 명령은 `{out}` 폴더에 `<장면>.png`(이름은 영문·숫자·`_`·`-`)를 쓰고 스스로 종료해야 하며, 준비가 되지 않으면 그림을 남기지 않아야 합니다. 엔진 종료 코드는 판정에 쓰지 않습니다.
+
+```bash
+# 1. 에디터를 빌드한 뒤 빈 폴더에 촬영 (엔진은 .uproject 의 EngineAssociation 으로 찾음)
+uv run --script scripts/ue_screens.py capture --repo ../MyGame --out D:/shots/run1
+# 2. 비교. 결과 JSON 에 장면별 전체 비율과 가장 나쁜 칸의 비율 포함
+uv run --script scripts/ue_screens.py check --repo ../MyGame --shots D:/shots/run1 --report D:/shots/report
+# 3. 의도한 변화만 장면 이름을 적어 교체 (모두 바꾸는 옵션 없음). 없앤 장면은 기준 파일을 직접 삭제
+uv run --script scripts/ue_screens.py accept 01_main 05_devices --repo ../MyGame --shots D:/shots/run1
+```
+
+- 채널별 밝기 차가 16을 넘는 화소를 다른 화소로 세고, 전체 비율과 32×32 칸 비율 중 하나라도 한계를 넘으면 바뀐 것으로 봅니다. 촬영한 PNG 도 기준과 같은 JPEG(품질 88)로 바꾼 뒤 비교합니다.
+- 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. 기본 브랜치 발행이 끝난 뒤 `screens-cache` job 이 갱신하고, PR 은 사본만 씁니다. 이 job 이 실패해도 발행 결과는 바뀌지 않지만, 끝날 때까지 Windows 러너와 다음 발행이 기다립니다.
 
 ## 새 프로젝트 도입
 
@@ -77,6 +107,7 @@ python3 scripts/ue_init_repo.py \
 - **Release 본문**: 이전 판 태그부터 이번 커밋까지의 squash 커밋 제목 끝 `(#번호)`로 PR 을 찾아 `변경 내용` → `화면 비교` → `포함된 PR` → 이전 판 비교 링크 → `다운로드` 순서로 적습니다. 정식판은 이전 정식판부터 모읍니다.
   - PR 본문의 `## 릴리즈 노트` 절에 `- 추가: …`, `- 개선: …`, `- 수정: …`, `- 제거: …` 형식으로 적은 줄을 분류별로 옮깁니다. 절이 없으면 PR 제목으로 대신합니다(`feat`→추가, `fix`→수정, `perf`·`refactor`→개선, 그 밖은 PR 목록에만). PR 이 30개를 넘으면 제목만 적습니다.
   - PR 본문의 `## 화면 비교` 절은 최근 PR 부터 최대 10쌍을 옮기고, 같은 저장소 `docs/ui/changes/` 이미지 주소의 ref 를 병합 커밋 sha 로 바꿉니다.
+  - `[screens]` 저장소는 두 판 사이에 바뀐 기준 화면의 이전·이후를 `화면 비교` 맨 앞에 자동으로 싣습니다. PR 본문의 `## 화면 비교` 와 합쳐 최대 10개이고, 넘는 장면은 이름만 적습니다.
   - 호출 저장소 `release.yml` 의 `jobs.release.permissions` 에 `contents: write` 와 `pull-requests: read` 가 필요합니다. 비공개 저장소에서 `pull-requests: read` 가 없으면 PR 제목만 나오며, 조회에 실패해도 다운로드 절은 발행됩니다.
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.

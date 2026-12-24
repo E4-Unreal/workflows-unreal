@@ -584,6 +584,60 @@ jobs:
           path: app/TestResults/
           if-no-files-found: ignore
 
+      - name: 기준 화면 촬영 (CPU 렌더링)
+        id: screens
+        if: ${{ fromJSON(needs.plan.outputs.config).screens.map != '' }}
+        timeout-minutes: 60
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+        run: |
+          & .ue-workflows/scripts/ue_screens_run.ps1
+          if ($LASTEXITCODE -eq 22) {
+            Write-Host "::warning title=ue_screens::촬영 시간 초과, 남은 화면으로 판정"
+            exit 0
+          }
+          exit $LASTEXITCODE
+
+      - name: 기준 화면 비교
+        if: ${{ !cancelled() && steps.screens.outcome != 'skipped' }}
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+        run: |
+          uv run --script .ue-workflows/scripts/ue_screens.py check `
+            --repo app `
+            --config-env CONFIG_JSON `
+            --shots "$env:SCREENS_DIR\out" `
+            --report "$env:SCREENS_DIR\report" `
+            --summary $env:GITHUB_STEP_SUMMARY
+
+      - name: 기준 화면 비교 결과 업로드
+        if: ${{ !cancelled() && steps.screens.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unreal-Screens-Win64
+          path: ${{ runner.temp }}/ue-screens/report/
+          if-no-files-found: ignore
+
+      - name: 촬영 컨테이너·캐시 사본 정리
+        if: ${{ always() && steps.screens.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+        run: |
+          docker rm -f "$env:CONTAINER_BASE-screens" *> $null
+          Remove-Item -Recurse -Force "$env:SCREENS_DIR\ddc" -ErrorAction SilentlyContinue
+          # 이미 없으면 정상
+          $global:LASTEXITCODE = 0
+
   merge:
     needs: [prepare, plan, test-linux, test-win64]
     if: >-

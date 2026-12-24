@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -13,14 +14,34 @@ from typing import Any
 ALLOWED_TARGETS = ("Linux", "Win64")
 ALLOWED_CONFIGS = ("Shipping", "Development")
 
-TOP_KEYS = {"uproject", "test_filter", "lfs", "ci", "release", "engine", "cache", "runners"}
+TOP_KEYS = {
+    "uproject",
+    "test_filter",
+    "lfs",
+    "ci",
+    "release",
+    "engine",
+    "cache",
+    "runners",
+    "screens",
+}
 SECTION_KEYS: dict[str, set[str]] = {
     "ci": {"targets", "run_tests", "skip_markers"},
     "release": {"targets", "configuration", "keep_dev", "artifacts_bucket", "run_tests"},
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
+    "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio"},
 }
+
+# 다른 화소가 이 비율을 넘으면 화면이 바뀐 것으로 판정 (ue_screens.py check)
+SCREENS_MAX_RATIO = 0.005  # 화면 전체
+SCREENS_MAX_TILE_RATIO = 0.5  # 가장 나쁜 32x32 칸
+
+SCREENS_MAP_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+")
+# `=`·따옴표는 엔진의 다른 명령행 인자로 읽힐 수 있어 제외
+SCREENS_EXEC_RE = re.compile(r"[A-Za-z0-9_., /-]+")
+REPO_PATH_PART_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
 
 
 class ConfigError(ValueError):
@@ -96,6 +117,56 @@ def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:
     return val
 
 
+def _require_ratio(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1:
+        raise ConfigError(f"{field} 검증 실패: 0 이상 1 미만 숫자 필요")
+    return float(value)
+
+
+def _require_repo_path(value: Any, field: str) -> str:
+    """저장소 안 정규화된 상대 경로만 허용 (`..`·절대 경로·드라이브 문자·역슬래시 거부)."""
+    path = _require_str(value, field)
+    if not all(REPO_PATH_PART_RE.fullmatch(part) for part in path.split("/")):
+        raise ConfigError(
+            f"{field} 검증 실패: 저장소 기준 상대 경로 필요, 영문·숫자·_.- 와 / 만 허용 ({path!r})"
+        )
+    return path
+
+
+def _screens(raw: dict[str, Any], ci_targets: list[str]) -> dict[str, Any]:
+    """기준 화면 검사 설정."""
+    screens = _section(raw, "screens")
+    missing = sorted({"map", "exec", "baseline", "titles"} - set(screens))
+    if missing:
+        raise ConfigError(f"[screens] 검증 실패: 필수 항목 누락 {', '.join(missing)}")
+    if "Win64" not in ci_targets:
+        raise ConfigError('[screens] 검증 실패: ci.targets 에 "Win64" 필요 (Win64 검사에서만 촬영)')
+
+    map_name = _require_str(screens["map"], "screens.map")
+    if not SCREENS_MAP_RE.fullmatch(map_name):
+        raise ConfigError(f"screens.map 검증 실패: /Game/... 형식 필요 ({map_name!r})")
+    command = _require_str(screens["exec"], "screens.exec")
+    if command.count("{out}") != 1 or not SCREENS_EXEC_RE.fullmatch(command.replace("{out}", "")):
+        raise ConfigError(
+            f"screens.exec 검증 실패: {{out}} 하나와 영문·숫자·공백·_.,/- 만 허용 ({command!r})"
+        )
+    titles = _require_repo_path(screens["titles"], "screens.titles")
+    if not titles.endswith(".json"):
+        raise ConfigError(f"screens.titles 검증 실패: .json 확장자 필요 ({titles})")
+    return {
+        "map": map_name,
+        "exec": command,
+        "baseline": _require_repo_path(screens["baseline"], "screens.baseline"),
+        "titles": titles,
+        "max_ratio": _require_ratio(
+            screens.get("max_ratio", SCREENS_MAX_RATIO), "screens.max_ratio"
+        ),
+        "max_tile_ratio": _require_ratio(
+            screens.get("max_tile_ratio", SCREENS_MAX_TILE_RATIO), "screens.max_tile_ratio"
+        ),
+    }
+
+
 def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
     """원시 TOML 딕셔너리 검증 및 기본값 채움."""
     _check_unknown_keys(raw, TOP_KEYS, "ue.toml 최상위")
@@ -156,7 +227,7 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
     runner_linux = _require_str(runners.get("linux", "arc-linux-xlarge"), "runners.linux")
     runner_windows = _require_str(runners.get("windows", "vm-windows-xlarge"), "runners.windows")
 
-    return {
+    config = {
         "uproject": uproject,
         "project_name": project_name,
         "test_filter": test_filter,
@@ -182,6 +253,9 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "runner_linux": runner_linux,
         "runner_windows": runner_windows,
     }
+    if "screens" in raw:  # 절이 없는 저장소의 출력은 그대로 유지
+        config["screens"] = _screens(raw, ci_targets)
+    return config
 
 
 def load_config(

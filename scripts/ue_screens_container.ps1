@@ -73,10 +73,11 @@ foreach ($attempt in 1..$maxAttempts) {
     Start-Sleep -Seconds 2
     $waited += 2
   }
-  if ($attempt -eq $maxAttempts -or $shots -gt 0 -or $watch.Elapsed.TotalMinutes -ge $minutes) { break }
-  # WARP 장치 제거로 한 장도 못 찍었을 때만 재시도. ue_screens.py run_capture 와 같은 조건
+  if ($attempt -eq $maxAttempts -or $watch.Elapsed.TotalMinutes -ge $minutes) { break }
+  # WARP 장치 제거로 끊겼을 때만 처음부터 재시도. ue_screens.py run_capture 와 같은 조건
   if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'DEVICE_REMOVED|GPU crash detected' -Quiet)) { break }
   Write-Host 'RETRY WARP device removed'
+  Remove-Item (Join-Path $env:UE_SCREENS_OUT '*.png')
   foreach ($file in $log, $stdout) {
     Copy-Item $file ($file -replace '\.log$', "-attempt$attempt.log")
     Remove-Item $file -ErrorAction SilentlyContinue

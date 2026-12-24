@@ -1657,7 +1657,8 @@ REMOVED_LOG = "LogD3D12RHI: Error: GPU crash detected:\n- Device 0 Removed: DXGI
         ([(REMOVED_LOG, 0, False), ("느림", 0, True)], 1, 2),
         ([("[HudCapture] 촬영 실패: 준비 안 됨", 0, False)], 1, 1),
         ([("Fatal error: Assertion failed", 0, False)], 1, 1),
-        ([(REMOVED_LOG, 1, False)], 0, 1),  # 일부만 찍힘: check 가 판정
+        ([(REMOVED_LOG, 2, False), ("정상", 1, False)], 0, 2),  # 찍다 끊기면 처음부터
+        ([("Fatal error", 1, False)], 0, 1),  # 다른 이유로 일부만 찍힘: check 가 판정
         ([(REMOVED_LOG, 0, True)], 1, 1),  # 시간 초과
     ],
 )
@@ -1690,12 +1691,14 @@ def test_ue_screens_capture_retries_only_device_removed(
         return timed_out
 
     monkeypatch.setattr(ue_screens, "run_process", run)
+    last_shots = runs[-1][1]
     args = ["capture", "--repo", str(repo), "--out", str(out), "--timeout-minutes", "1"]
     assert ue_screens.main([*args, "--engine", str(tmp_path / "engine")]) == code
     captured = capsys.readouterr()
     assert json.loads(captured.out)["attempts"] == attempts == len(timeouts)
     assert not runs
     assert captured.err.count("::warning") == attempts - 1
+    assert len(list(out.glob("*.png"))) == last_shots  # 끊긴 시도의 PNG 는 남지 않음
     failed = {path.name for path in out.glob("ue-attempt*.log")}
     assert failed == {f"ue-attempt{number}.log" for number in range(1, attempts)}
     assert (out / "ue.log").read_text(encoding="utf-8") == logs[-1]
@@ -1707,15 +1710,17 @@ def test_ue_screens_capture_retries_only_device_removed(
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 컨테이너용 PowerShell 스크립트")
 @pytest.mark.parametrize(
-    ("first_log", "second_shot", "code", "retried"),
+    ("first_log", "first_shot", "second_shot", "code", "retried"),
     [
-        ("DXGI_ERROR_DEVICE_REMOVED", True, 0, True),
-        ("DXGI_ERROR_DEVICE_REMOVED", False, 23, True),
-        ("Fatal error", True, 23, False),
+        ("DXGI_ERROR_DEVICE_REMOVED", False, True, 0, True),
+        ("DXGI_ERROR_DEVICE_REMOVED", True, True, 0, True),
+        ("DXGI_ERROR_DEVICE_REMOVED", False, False, 23, True),
+        ("Fatal error", False, True, 23, False),
+        ("Fatal error", True, True, 0, False),
     ],
 )
 def test_ue_screens_container_retry(
-    tmp_path: Path, first_log: str, second_shot: bool, code: int, retried: bool
+    tmp_path: Path, first_log: str, first_shot: bool, second_shot: bool, code: int, retried: bool
 ) -> None:
     """엔진 자리에 cmd.exe 를 두고 컨테이너 스크립트를 실제로 실행."""
     engine, out = tmp_path / "Engine", tmp_path / "out"
@@ -1728,6 +1733,7 @@ def test_ue_screens_container_retry(
         f"if exist {tmp_path}\\ran goto second",
         f"echo x> {tmp_path}\\ran",
         f"echo {first_log}> {out}\\ue.log",
+        *([f"echo x> {out}\\partial.png"] if first_shot else []),
         "exit 3",
         ":second",
         f"echo {first_log}> {out}\\ue.log",
@@ -1756,6 +1762,7 @@ def test_ue_screens_container_retry(
     assert ("RETRY" in done.stdout) == retried
     assert (out / "ue-attempt1.log").exists() == retried
     assert (out / "stdout-attempt1.log").exists() == retried
+    assert (out / "partial.png").exists() == (first_shot and not retried)
 
 
 def test_ue_screens_timeout_kills_only_own_tree(tmp_path: Path) -> None:

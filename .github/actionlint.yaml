@@ -3,3 +3,4 @@ self-hosted-runner:
     - arc-linux-low
     - arc-linux-xlarge
     - vm-windows-xlarge
+    - vm-windows-2xlarge

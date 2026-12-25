@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -21,9 +22,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ue_artifacts
+import ue_changes
 import ue_config
 import ue_init_repo
 import ue_inject_version
+import ue_python_tests
 import ue_release_notes
 import ue_release_plan
 import ue_screens
@@ -1988,3 +1991,226 @@ def test_ue_release_notes_screen_failure_keeps_rest(
     )
     assert "**챔버 (#1)**" in notes and "## 다운로드" in notes
     assert "기준 화면 비교 실패" in capsys.readouterr().err
+
+
+CHANGES_RAW = {
+    "uproject": "A.uproject",
+    "changes": {"docs": ["docs/**", "**/*.md"]},
+    "python": {"tests": ["pytest -q tests"]},
+}
+
+
+def test_ue_config_changes_and_python_sections() -> None:
+    config = ue_config.parse_config(CHANGES_RAW)
+    assert config["changes_docs"] == ["docs/**", "**/*.md"]
+    assert config["python_tests"] == ["pytest -q tests"]
+    plain = ue_config.parse_config({"uproject": "A.uproject"})
+    assert "changes_docs" not in plain and "python_tests" not in plain
+
+
+@pytest.mark.parametrize(("section", "key"), [("changes", "docs"), ("python", "tests")])
+@pytest.mark.parametrize("value", [[], [""], ["  "], [1], "docs/**", None])
+def test_ue_config_rejects_invalid_changes_python(section: str, key: str, value: Any) -> None:
+    table = {} if value is None else {key: value}
+    with pytest.raises(ue_config.ConfigError, match=rf"{section}"):
+        ue_config.parse_config({"uproject": "A.uproject", section: table})
+
+
+@pytest.mark.parametrize("section", ["changes", "python"])
+def test_ue_config_rejects_unknown_key_in_new_sections(section: str) -> None:
+    raw = {**CHANGES_RAW, section: {**CHANGES_RAW[section], "extra": ["x"]}}
+    with pytest.raises(ue_config.ConfigError, match="extra"):
+        ue_config.parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "expected"),
+    [
+        ("**/*.md", "README.md", True),
+        ("**/*.md", "a/b.md", True),
+        ("**/*.md", "a/b.mdx", False),
+        ("docs/**", "docs/a/b.png", True),
+        ("docs/**", "docsx/a", False),
+        ("docs/**", "docs", False),
+        ("docs/**", "a/docs/b", False),
+        ("docs/**", "Docs/a", False),
+        ("*.md", "a/b.md", False),
+        ("a/**/b", "a/b", True),
+        ("a/**/b", "a/x/y/b", True),
+        ("a/**/b", "a/xb", False),
+        ("a/*", "a/b/c", False),
+        ("a.b", "axb", False),
+        ("docs/[x].md", "docs/x.md", False),
+        ("**", "a/b/c", True),
+    ],
+)
+def test_ue_changes_glob(pattern: str, path: str, expected: bool) -> None:
+    assert bool(ue_changes.glob_regex(pattern).fullmatch(path)) is expected
+
+
+DOCS_CONFIG = {
+    "changes_docs": ["docs/**", "**/*.md", ".github/**"],
+    "screens": {"baseline": "docs/ui/screens", "titles": "docs/meta/titles.json"},
+}
+
+
+def _classify(
+    tmp_path: Path,
+    change: dict[str, str],
+    config: dict[str, Any] = DOCS_CONFIG,
+    *extra: str,
+    rename: tuple[str, str] | None = None,
+    pr: str = "7",
+) -> str:
+    repo = tmp_path / "app"
+    base = _tagged_repo(repo, {"Source/A.cpp": CODE_TEXT, "README.md": "x"})
+    if rename:
+        (repo / rename[1]).parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "mv", *rename)
+    if change or rename:
+        _commit(repo, change)
+    output = tmp_path / "out.txt"
+    env_name = "UE_TEST_CHANGES_CONFIG"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(env_name, json.dumps(config))
+        args = ["--repo", str(repo), "--config-env", env_name, "--base", base]
+        args += ["--github-output", str(output), "--pr-number", pr, *extra]
+        assert ue_changes.main(args) == 0
+    return output.read_text(encoding="utf-8").strip()
+
+
+def test_ue_changes_docs_only(tmp_path: Path) -> None:
+    change = {"README.md": "y", "docs/a/b.png": "p", "docs/한글 문서.txt": "k"}
+    assert _classify(tmp_path, change) == "docs_only=true"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"README.md": "y", "Source/B.cpp": "b"},
+        {"docs/ui/screens/01_main.png": "p"},
+        {"docs/UI/Screens/01_main.png": "p"},
+        {"docs/meta/titles.json": "{}"},
+        {".github/config/ue.toml": "x"},
+    ],
+    ids=["empty", "code", "baseline", "baseline-case", "titles", "config"],
+)
+def test_ue_changes_needs_full(tmp_path: Path, change: dict[str, str]) -> None:
+    assert _classify(tmp_path, change) == "docs_only=false"
+
+
+def test_ue_changes_code_moved_into_docs(tmp_path: Path) -> None:
+    rename = ("Source/A.cpp", "docs/A.cpp")
+    assert _classify(tmp_path, {}, rename=rename) == "docs_only=false"
+
+
+@pytest.mark.parametrize(
+    ("config", "extra", "pr"),
+    [
+        (DOCS_CONFIG, (), ""),
+        (DOCS_CONFIG, ("--force-full",), "7"),
+        ({"screens": DOCS_CONFIG["screens"]}, (), "7"),
+    ],
+    ids=["no-pr", "forced", "no-docs-list"],
+)
+def test_ue_changes_full_by_condition(
+    tmp_path: Path, config: dict[str, Any], extra: tuple[str, ...], pr: str
+) -> None:
+    assert _classify(tmp_path, {"README.md": "y"}, config, *extra, pr=pr) == "docs_only=false"
+
+
+def test_ue_changes_without_screens_section(tmp_path: Path) -> None:
+    config = {"changes_docs": ["docs/**"]}
+    change = {"docs/ui/screens/01_main.png": "p"}
+    assert _classify(tmp_path, change, config) == "docs_only=true"
+
+
+def test_ue_changes_git_failure_is_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _tagged_repo(tmp_path / "app", {"README.md": "x"})
+    monkeypatch.setenv("UE_TEST_CHANGES_CONFIG", json.dumps(DOCS_CONFIG))
+    output = tmp_path / "out.txt"
+    args = ["--repo", str(tmp_path / "app"), "--config-env", "UE_TEST_CHANGES_CONFIG"]
+    args += ["--base", "0" * 40, "--github-output", str(output), "--pr-number", "7"]
+    assert ue_changes.main(args) == 1
+    assert not output.exists()
+
+
+def _python_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str]
+) -> tuple[int, str]:
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("UE_TEST_PY_CONFIG", json.dumps({"python_tests": commands}))
+    args = ["--config-env", "UE_TEST_PY_CONFIG", "--cwd", str(tmp_path)]
+    code = ue_python_tests.main([*args, "--summary", str(summary)])
+    return code, summary.read_text(encoding="utf-8")
+
+
+def _python_command(code: str) -> str:
+    return f'"{Path(sys.executable).as_posix()}" -c "{code}"'
+
+
+def test_ue_python_tests_runs_all_in_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write = _python_command("open('ran', 'w').close(); print('출력 확인')")
+    code, summary = _python_tests(tmp_path, monkeypatch, [write])
+    out = capsys.readouterr().out
+    assert code == 0 and (tmp_path / "ran").is_file()
+    assert "::group::" in out and "::endgroup::" in out and "출력 확인" in out
+    assert "| 0 |" in summary
+
+
+def test_ue_python_tests_continues_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = [
+        _python_command("raise SystemExit(3)"),
+        "no-such-program-ue-test --x",
+        'broken "quote',
+        _python_command("open('ran', 'w').close()"),
+    ]
+    code, summary = _python_tests(tmp_path, monkeypatch, commands)
+    assert code == 1 and (tmp_path / "ran").is_file()
+    rows = [line for line in summary.splitlines() if line.startswith("| `")]
+    assert [row.split(" | ")[1] for row in rows] == ["3", "127", "127", "0"]
+
+
+def test_ue_python_tests_without_commands_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UE_TEST_PY_CONFIG", "{}")
+    assert ue_python_tests.main(["--config-env", "UE_TEST_PY_CONFIG"]) == 1
+
+
+def _job(name: str) -> str:
+    """ue-ci.yml 의 job 하나. CI 검증 환경에 PyYAML 이 없어 텍스트로 분리."""
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-ci.yml").read_text(encoding="utf-8")
+    body = text.split(f"\n  {name}:\n", 1)[1]
+    return re.split(r"\n  [a-z0-9-]+:\n", body)[0]
+
+
+def test_ue_ci_merge_waits_for_python_tests() -> None:
+    merge = _job("merge")
+    assert re.search(r"needs: \[[^\]]*\btest-python\b", merge)
+    condition = merge.split("    if: >-", 1)[1].split("    runs-on:", 1)[0]
+    token = merge.split("id: app-token", 1)[1].split("uses:", 1)[0]
+    gate = merge.split("id: gate", 1)[1].split("- name:", 1)[0]
+    for result in ("failure", "cancelled"):
+        for job in ("test-linux", "test-win64", "test-python"):
+            assert f"needs.{job}.result == '{result}'" in condition
+        for name in ("LIN_RES", "WIN_RES", "PY_RES"):
+            assert f'"${name}" = "{result}"' in gate
+    for status in ("success", "skipped"):
+        assert f"needs.test-python.result == '{status}'" in token
+    assert "PY_RES: ${{ needs.test-python.result }}" in gate
+
+
+def test_ue_ci_python_job_has_no_secrets() -> None:
+    job = _job("test-python")
+    assert "secrets." not in job and "token:" not in job
+    assert job.count("persist-credentials: false") == 2
+    permissions = job.split("    permissions:\n", 1)[1].split("    steps:", 1)[0]
+    lines = permissions.strip().splitlines()
+    assert len(lines) == 1 and lines[0].split("#")[0].strip() == "contents: read"
+    assert "timeout-minutes: 20" in job

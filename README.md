@@ -8,12 +8,14 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 
 | 경로 | 역할 |
 |---|---|
-| `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64`) 및 squash 병합 |
+| `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python`) 및 squash 병합 |
 | `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 (`ue.toml` 연동) |
 | `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
 | `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
 | `scripts/ue_config.py` | `.github/config/ue.toml` 파싱 및 스키마 검증 (`--no-check-uproject` 지원) |
+| `scripts/ue_changes.py` | PR 이 문서만 바꿨는지 판정 (`[changes]` 저장소만 생략) |
+| `scripts/ue_python_tests.py` | `[python] tests` 명령 실행·결과 요약 |
 | `scripts/ue_init_repo.py` | 새 언리얼 프로젝트 초기 도입 파일(`ue.toml`, 호출 워크플로, `actionlint.yaml`, PR 양식) 생성 및 변수/시크릿 진단 |
 | `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드·이전 판 태그 결정 |
@@ -69,7 +71,25 @@ titles = "docs/ui/screens/titles.json"  # {"01_main": "첫 화면"}
 max_ratio = 0.0005     # 선택. 다른 화소의 전체 비율 한계
 max_tile_ratio = 0.1   # 선택. 가장 나쁜 32x32 칸의 비율 한계
 max_strong_tile_ratio = 0.02  # 선택. 채널 차가 32 를 넘는 화소만 센 칸의 비율 한계 (글자 획 하나)
+
+# 선택. 이 경로만 바뀐 PR 은 검사 생략
+[changes]
+docs = ["docs/**", "**/*.md"]
+
+# 선택. PR 검사에서 차례로 실행할 파이썬 테스트 (셸 없이 실행)
+[python]
+tests = ["uvx --with pytest-xdist pytest -q -n auto tests"]
 ```
+
+## 문서만 바뀐 PR 과 파이썬 테스트
+
+CI 는 변경 종류로 테스트를 고르지 않습니다. 문서만 바뀌었으면 언리얼 검사·화면 촬영·파이썬 테스트를 모두 생략하고 병합하며, 그 밖에는 전부 돌립니다. 판정은 `plan` job 이 base 와 병합본의 차이(이름 변경은 삭제와 추가로 분리)로 하고, 워크플로 `paths` 필터는 쓰지 않습니다.
+
+- 문서 생략 조건 (모두 참): PR 번호가 있음, `run_windows_test`·`clean_cache` 가 꺼짐, `[changes] docs` 가 있음, 바뀐 파일이 1개 이상, 모든 파일이 목록에 맞음.
+- 목록에 맞아도 전체 검사: 기준 화면 폴더(`[screens] baseline`) 아래 파일과 `titles` 파일(대소문자 무시), `.github/config/ue.toml`.
+- 글롭은 `**`(0개 이상 폴더)와 `*`(`/` 를 넘지 않음)만 해석하고 대소문자를 구분합니다. 나머지 문자는 그대로 비교합니다.
+- 모르면 전체를 돕니다. 변경 목록 조회에 실패하면 검사가 실패해 병합되지 않습니다.
+- `test-python` 은 `runners.light` 러너에서 20분 안에 돌고, 시크릿·서브모듈·LFS 없이 읽기 권한만 씁니다. 명령 하나가 실패해도 나머지를 실행합니다. `uv` 가 없으면 설치합니다.
 
 ## 기준 화면 검사
 

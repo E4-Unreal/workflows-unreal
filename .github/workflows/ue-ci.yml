@@ -96,6 +96,8 @@ jobs:
       windows_image: ${{ steps.resolve.outputs.windows_image }}
       run_linux: ${{ steps.resolve.outputs.run_linux }}
       run_win64: ${{ steps.resolve.outputs.run_win64 }}
+      docs_only: ${{ steps.changes.outputs.docs_only }}
+      run_python: ${{ steps.resolve.outputs.run_python }}
       runner_linux: ${{ fromJSON(steps.cfg.outputs.config).runner_linux }}
       runner_windows: ${{ fromJSON(steps.cfg.outputs.config).runner_windows }}
     steps:
@@ -135,12 +137,27 @@ jobs:
         id: cfg
         run: python3 .ue-workflows/scripts/ue_config.py --repo app --github-output "$GITHUB_OUTPUT"
 
+      - name: 변경 분류 (문서만 변경 판정)
+        id: changes
+        env:
+          CONFIG_JSON: ${{ steps.cfg.outputs.config }}
+          BASE_SHA: ${{ steps.merge.outputs.base_sha }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          FORCE_FULL: ${{ inputs.run_windows_test || inputs.clean_cache }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$FORCE_FULL" = "true" ]; then args+=(--force-full); fi
+          python3 .ue-workflows/scripts/ue_changes.py --repo app --config-env CONFIG_JSON \
+            --base "$BASE_SHA" --pr-number "$PR_NUMBER" --github-output "$GITHUB_OUTPUT" "${args[@]}"
+
       - name: 엔진 버전 및 타겟 해석
         id: resolve
         env:
           CONFIG_JSON: ${{ steps.cfg.outputs.config }}
           REGISTRY: ${{ inputs.registry }}
           RUN_WIN_IN: ${{ inputs.run_windows_test }}
+          DOCS_ONLY: ${{ steps.changes.outputs.docs_only }}
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -161,11 +178,19 @@ jobs:
           run_linux = "Linux" in ci_targets
           run_win64 = ("Win64" in ci_targets) or (os.environ["RUN_WIN_IN"] == "true")
 
+          docs_only = os.environ["DOCS_ONLY"] == "true"
+          if docs_only:
+              run_linux = run_win64 = False
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+                  fh.write("문서만 변경, 검사 생략\n")
+          run_python = bool(cfg.get("python_tests")) and not docs_only
+
           print(f"engine_version={assoc}")
           print(f"linux_image={lin_img}")
           print(f"windows_image={win_img}")
           print(f"run_linux={'true' if run_linux else 'false'}")
           print(f"run_win64={'true' if run_win64 else 'false'}")
+          print(f"run_python={'true' if run_python else 'false'}")
           PY
 
   test-linux:
@@ -638,8 +663,53 @@ jobs:
           # 이미 없으면 정상
           $global:LASTEXITCODE = 0
 
+  test-python:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_python == 'true' }}
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 20
+    permissions:
+      contents: read # PR 의 명령을 실행하므로 읽기만, 시크릿 미전달
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: 대상 저장소 체크아웃 (base)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: base + head 병합
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$HEAD_SHA" != "$BASE_SHA" ]; then
+            git -C app -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-ff "$HEAD_SHA"
+          fi
+
+      - name: Python 테스트
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          python3 .ue-workflows/scripts/ue_python_tests.py --config-env CONFIG_JSON --cwd app --summary "$GITHUB_STEP_SUMMARY"
+
   merge:
-    needs: [prepare, plan, test-linux, test-win64]
+    needs: [prepare, plan, test-linux, test-win64, test-python]
     if: >-
       ${{ always()
       && inputs.pr_number != ''
@@ -648,8 +718,10 @@ jobs:
               && (needs.plan.result != 'success'
                   || needs.test-linux.result == 'failure'
                   || needs.test-win64.result == 'failure'
+                  || needs.test-python.result == 'failure'
                   || needs.test-linux.result == 'cancelled'
                   || needs.test-win64.result == 'cancelled'
+                  || needs.test-python.result == 'cancelled'
                   || needs.prepare.outputs.auto_merge == 'true'))) }}
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 5
@@ -682,7 +754,8 @@ jobs:
           && needs.prepare.result == 'success'
           && needs.plan.result == 'success'
           && (needs.test-linux.result == 'success' || needs.test-linux.result == 'skipped')
-          && (needs.test-win64.result == 'success' || needs.test-win64.result == 'skipped') }}
+          && (needs.test-win64.result == 'success' || needs.test-win64.result == 'skipped')
+          && (needs.test-python.result == 'success' || needs.test-python.result == 'skipped') }}
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -697,6 +770,7 @@ jobs:
           PLAN_RES: ${{ needs.plan.result }}
           LIN_RES: ${{ needs.test-linux.result }}
           WIN_RES: ${{ needs.test-win64.result }}
+          PY_RES: ${{ needs.test-python.result }}
           RUN_CI: ${{ needs.prepare.outputs.run_ci }}
         run: |
           set -euo pipefail
@@ -707,9 +781,9 @@ jobs:
             exit 0
           elif [ "$PLAN_RES" != "success" ]; then
             res="$PLAN_RES"
-          elif [ "$LIN_RES" = "failure" ] || [ "$WIN_RES" = "failure" ]; then
+          elif [ "$LIN_RES" = "failure" ] || [ "$WIN_RES" = "failure" ] || [ "$PY_RES" = "failure" ]; then
             res="failure"
-          elif [ "$LIN_RES" = "cancelled" ] || [ "$WIN_RES" = "cancelled" ]; then
+          elif [ "$LIN_RES" = "cancelled" ] || [ "$WIN_RES" = "cancelled" ] || [ "$PY_RES" = "cancelled" ]; then
             res="cancelled"
           else
             res="success"

@@ -10,6 +10,7 @@ sequenceDiagram
   participant Prep as pr-prepare
   participant Plan as plan
   participant Test as test-linux / win64
+  participant Py as test-python
   participant Merge as pr-merge
   participant Proof as 통과 기록
 
@@ -18,6 +19,11 @@ sequenceDiagram
   Prep-->>PR: base_sha, head_sha
   PR->>Plan: 병합·ue.toml 검증
   Plan-->>PR: 설정·이미지 태그
+  opt 문서만 변경이 아니고 [python] 설정
+    PR->>Py: base+head 머지
+    Py-->>PR: 테스트 결과 요약
+  end
+  Note over Plan,Test: 문서만 변경이면 test job 모두 생략
   PR->>Test: base+head 머지·LFS·서브모듈
   Test->>Test: 컴파일·NullRHI 테스트
     Test->>Proof: 통과 키 저장

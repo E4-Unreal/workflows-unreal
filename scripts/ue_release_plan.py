@@ -322,8 +322,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         # 설정이 없으면(옛 워크플로) 기본 문서 규칙
         config = json.loads(os.environ.get("CONFIG_JSON") or "{}")
+        # decide 가 생략 판정을 쓰는 경우(기본 브랜치의 태그 없는 push)에만 비교
+        dev_candidate = (
+            env["EVENT"] == "push"
+            and env["REF"] == f"refs/heads/{env['DEFAULT_BRANCH']}"
+            and env["IS_RELEASE"] != "true"
+        )
         docs_only, compared_tag, first_code_path = (
-            _docs_only(args.repo, env["SHA"], config) if env["EVENT"] == "push" else (False, "", "")
+            _docs_only(args.repo, env["SHA"], config) if dev_candidate else (False, "", "")
         )
         plan = decide(env, tags, workflows_differ=wf_diff, docs_only=docs_only)
         publishes = plan["mode"] in ("dev", "release")

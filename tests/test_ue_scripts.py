@@ -1923,7 +1923,7 @@ def _fresh(
     monkeypatch.setenv("UE_TEST_CACHE_CONFIG", json.dumps({"screens": screens}))
     args = ["fresh", "--root", str(tmp_path / "cache"), "--repo-name", "game"]
     args += ["--repo", str(tmp_path / "app"), "--config-env", "UE_TEST_CACHE_CONFIG"]
-    args += ["--image-id", image, "--github-output", str(output)]
+    args += [f"--image-id={image}", "--github-output", str(output)]
     assert ue_screens_cache.main(args) == 0
     result = dict(json.loads(capsys.readouterr().out))
     lines = output.read_text(encoding="utf-8").splitlines()
@@ -1937,7 +1937,8 @@ def _save_key(tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> i
     work.mkdir(exist_ok=True)
     (work / "a.bin").write_bytes(b"ddc")
     args = ["save", "--root", str(tmp_path / "cache"), "--repo-name", "game"]
-    code = ue_screens_cache.main([*args, "--work", str(work), "--key", key])
+    # 워크플로와 같은 단일 토큰 형식. 빈 키도 인자로 전달
+    code = ue_screens_cache.main([*args, "--work", str(work), f"--key={key}"])
     capsys.readouterr()
     return code
 
@@ -2069,6 +2070,16 @@ def test_ue_screens_cache_fresh_failure_refreshes(
     assert result["fresh"] is False and result["key"] == ""
 
 
+def test_ue_screens_cache_empty_image_id_refreshes(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _fresh(tmp_path, capsys, monkeypatch, image="")
+    assert result["fresh"] is False and result["key"] == ""
+
+
 def test_ue_screens_cache_failed_save_keeps_old_key(
     tmp_path: Path,
     cached_app: Path,
@@ -2101,7 +2112,10 @@ def test_ue_screens_cache_workflow_order() -> None:
     )
     assert text.index("ue_screens_cache.py fresh") < text.index("ue_screens_run.ps1")
     assert text.count("if: ${{ steps.key.outputs.fresh != 'true' }}") == 2
-    assert "--key $env:CACHE_KEY" in text
+    # PowerShell 은 빈 변수를 인자에서 빼므로 `이름=값` 한 토큰 필요
+    assert '"--key=$env:CACHE_KEY"' in text
+    assert '"--image-id=$imageId"' in text
+    assert "continue-on-error" not in text
     release = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
     assert "gh workflow run screens-cache.yml" in release
     assert "\n  screens-cache:\n" not in release
@@ -2554,6 +2568,31 @@ def test_ue_release_plan_summary_shows_compared_tag_and_first_code_path(
     lines = summary.read_text(encoding="utf-8").splitlines()
     assert "- 비교 기준: `v0.1.0`" in lines
     assert "- 문서 밖 첫 변경: `Game/Source/B.cpp`" in lines
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(
+            {"REF": "refs/tags/v0.2.0", "LABEL": "0.2.0", "IS_RELEASE": "true"}, id="tag-push"
+        ),
+        pytest.param({"REF": "refs/heads/feature"}, id="other-branch"),
+        pytest.param({"IS_RELEASE": "true"}, id="tagged-default-branch"),
+    ],
+)
+def test_ue_release_plan_compares_only_for_dev_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    overrides: dict[str, str],
+) -> None:
+    repo = tmp_path / "app"
+    _tagged_repo(repo, {CODE: CODE_TEXT})
+    _commit(repo, {"Game/Source/B.cpp": "b"})
+    summary = tmp_path / "summary.md"
+    _plan(repo, monkeypatch, capsys, "--summary", str(summary), **overrides)
+    text = summary.read_text(encoding="utf-8")
+    assert "비교 기준" not in text and "문서 밖 첫 변경" not in text
 
 
 def test_ue_ci_skips_unreal_for_python_only_and_release_passes_config() -> None:

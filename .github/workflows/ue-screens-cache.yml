@@ -87,7 +87,6 @@ jobs:
       && fromJSON(needs.plan.outputs.config).cache_ddc }}
     runs-on: ${{ needs.plan.outputs.runner_windows }}
     timeout-minutes: 150
-    continue-on-error: true
     # 빌드 job 과 그룹을 나눠, 대기 중인 배포 빌드를 취소시키지 않게 함
     concurrency:
       group: ue-screens-cache-${{ github.repository }}
@@ -166,12 +165,13 @@ jobs:
           $ErrorActionPreference = "Stop"
           $imageId = docker image inspect --format '{{.Id}}' $env:IMAGE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 빈 값은 PowerShell 이 인자에서 빼므로 `이름=값` 한 토큰으로 전달
           $result = uv run --script .ue-workflows/scripts/ue_screens_cache.py fresh `
             --root $env:CACHE_ROOT `
             --repo-name $env:REPO_NAME `
             --repo app `
             --config-env CONFIG_JSON `
-            --image-id $imageId `
+            "--image-id=$imageId" `
             --github-output $env:GITHUB_OUTPUT
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $checked = $result | ConvertFrom-Json
@@ -207,7 +207,7 @@ jobs:
             --root $env:CACHE_ROOT `
             --repo-name $env:REPO_NAME `
             --work "$env:SCREENS_DIR\ddc" `
-            --key $env:CACHE_KEY
+            "--key=$env:CACHE_KEY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $saved = $result | ConvertFrom-Json
           $line = "화면 촬영 셰이더 캐시: {0:N2} GB, 저장 {1}초" -f ($saved.bytes / 1GB), $saved.seconds

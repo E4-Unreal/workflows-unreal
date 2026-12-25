@@ -24,6 +24,8 @@ TOP_KEYS = {
     "cache",
     "runners",
     "screens",
+    "changes",
+    "python",
 }
 SECTION_KEYS: dict[str, set[str]] = {
     "ci": {"targets", "run_tests", "skip_markers"},
@@ -32,6 +34,8 @@ SECTION_KEYS: dict[str, set[str]] = {
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
     "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
+    "changes": {"docs"},
+    "python": {"tests"},
 }
 
 # 다른 화소가 이 비율을 넘으면 화면이 바뀐 것으로 판정 (ue_screens.py check)
@@ -116,6 +120,14 @@ def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:
         raise ConfigError(f"[{name}] 검증 실패: 테이블 형식 필요")
     _check_unknown_keys(val, SECTION_KEYS[name], f"[{name}]")
     return val
+
+
+def _require_entries(raw: dict[str, Any], name: str, key: str) -> list[str]:
+    """선택 절의 필수 문자열 배열. 비어 있으면 오류."""
+    value = _section(raw, name).get(key)
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{name}.{key} 검증 실패: 비어 있지 않은 문자열 배열 필요")
+    return _require_str_list(value, f"{name}.{key}")
 
 
 def _require_ratio(value: Any, field: str) -> float:
@@ -260,6 +272,10 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
     }
     if "screens" in raw:  # 절이 없는 저장소의 출력은 그대로 유지
         config["screens"] = _screens(raw, ci_targets)
+    if "changes" in raw:
+        config["changes_docs"] = _require_entries(raw, "changes", "docs")
+    if "python" in raw:
+        config["python_tests"] = _require_entries(raw, "python", "tests")
     return config
 
 

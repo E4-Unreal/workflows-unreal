@@ -11,6 +11,9 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
+
+import ue_changes
 
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 LABEL_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+)-g[0-9a-f]+")
@@ -101,7 +104,7 @@ def decide(
         if not dev_match:
             raise PlanError(f"개발판 표기 검증 실패: {label}")
         if docs_only:
-            return _result("none", "마지막 릴리스 이후 문서·워크플로만 변경, 개발판 생략")
+            return _result("none", "마지막 릴리스 이후 언리얼 빌드와 무관한 변경만 있음, 개발판 생략")
         return _result(
             "dev",
             "기본 브랜치 push 개발판",
@@ -186,8 +189,14 @@ def _workflows_differ(repo: Path, default_branch: str, sha: str) -> bool:
     return bool(diff.stdout.strip())
 
 
-def _is_docs_path(path: str) -> bool:
-    return path.startswith(("docs/", ".github/workflows/")) or path.endswith(".md")
+def _is_docs_path(path: str, config: Mapping[str, Any]) -> bool:
+    """개발판을 만들 필요가 없는 경로. `[changes]` 가 있으면 PR 검사와 같은 규칙."""
+    if not config.get("changes_docs"):
+        return path.startswith(("docs/", ".github/workflows/")) or path.endswith(".md")
+    rules = dict(config)
+    # 릴리스에서 워크플로 변경은 패키지 내용과 무관
+    rules["changes_docs"] = [*config["changes_docs"], ".github/workflows/**"]
+    return not ue_changes.full_reason([path], rules, python_only=True)
 
 
 def _git_stdout(repo: Path, *args: str) -> str:
@@ -227,27 +236,36 @@ def _previous_tag(repo: Path, sha: str, mode: str) -> str:
         return ""
 
 
-def _docs_only(repo: Path, sha: str) -> bool:
-    """가장 가까운 조상 릴리스 태그 이후 변경의 문서·워크플로 한정 여부.
+def _docs_only(repo: Path, sha: str, config: Mapping[str, Any]) -> tuple[bool, str, str]:
+    """(개발판 생략 여부, 비교한 태그, 문서 밖 첫 변경 경로).
 
+    비교 대상은 가장 가까운 조상 릴리스 태그.
     판단 불가(태그 없음·git 실패)와 변경 0개(배포된 커밋 재실행)는 배포 쪽인 False.
     """
     try:
         nearest = _nearest_tag(repo, sha, RELEASED_TAG_RE, include_current=True)
         if not nearest:
-            return False
+            return False, "", ""
         # --no-renames: 코드가 docs/ 로 옮겨진 경우 원래 경로 삭제도 포함
         diff = _git_stdout(
             repo, "diff", "--no-renames", "--name-only", "-z", f"refs/tags/{nearest}", sha
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"::warning title=ue_release_plan::변경 파일 비교 실패, 배포 진행: {exc}", file=sys.stderr)
-        return False
+        return False, "", ""
     paths = [path for path in diff.split("\0") if path]
-    return bool(paths) and all(_is_docs_path(path) for path in paths)
+    first = next((path for path in paths if not _is_docs_path(path, config)), "")
+    return bool(paths) and not first, nearest, first
 
 
-def format_summary(plan: Mapping[str, str], env: Mapping[str, str], workflows_differ: bool) -> str:
+def format_summary(
+    plan: Mapping[str, str],
+    env: Mapping[str, str],
+    workflows_differ: bool,
+    *,
+    compared_tag: str = "",
+    first_code_path: str = "",
+) -> str:
     """GitHub Step Summary 마크다운 생성."""
     titles = {
         "dev": "개발판",
@@ -263,6 +281,10 @@ def format_summary(plan: Mapping[str, str], env: Mapping[str, str], workflows_di
     if plan["tag"]:
         lines.append(f"- 판: `{plan['tag']}`")
     lines.append(f"- 방식: {plan['why']}")
+    if compared_tag:
+        lines.append(f"- 비교 기준: `{compared_tag}`")
+    if first_code_path:
+        lines.append(f"- 문서 밖 첫 변경: `{' '.join(first_code_path.split())}`")
     if plan["mode"] == "dry" and workflows_differ and env["IS_RELEASE"] != "true":
         lines.append(f"- 주의: {_hand_tag_guide(plan['tag'], env['SHA'])}")
     return "\n".join(lines) + "\n"
@@ -298,13 +320,17 @@ def main(argv: list[str] | None = None) -> int:
             if env["EVENT"] == "workflow_dispatch"
             else False
         )
-        docs_only = env["EVENT"] == "push" and _docs_only(args.repo, env["SHA"])
+        # 설정이 없으면(옛 워크플로) 기본 문서 규칙
+        config = json.loads(os.environ.get("CONFIG_JSON") or "{}")
+        docs_only, compared_tag, first_code_path = (
+            _docs_only(args.repo, env["SHA"], config) if env["EVENT"] == "push" else (False, "", "")
+        )
         plan = decide(env, tags, workflows_differ=wf_diff, docs_only=docs_only)
         publishes = plan["mode"] in ("dev", "release")
         plan["previous_tag"] = (
             _previous_tag(args.repo, env["SHA"], plan["mode"]) if publishes else ""
         )
-    except (PlanError, subprocess.CalledProcessError) as exc:
+    except (PlanError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         print(f"::error title=ue_release_plan::{exc}", file=sys.stderr)
         return 1
 
@@ -314,7 +340,15 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(f"{key}={value}\n")
     if args.summary is not None:
         with args.summary.open("a", encoding="utf-8") as fh:
-            fh.write(format_summary(plan, env, wf_diff))
+            fh.write(
+                format_summary(
+                    plan,
+                    env,
+                    wf_diff,
+                    compared_tag=compared_tag,
+                    first_code_path=first_code_path,
+                )
+            )
 
     print(json.dumps(plan, ensure_ascii=False))
     return 0

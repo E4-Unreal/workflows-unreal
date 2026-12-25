@@ -1,6 +1,6 @@
 # E4-Unreal/workflows-unreal
 
-UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니다. 호출 저장소는 짧은 호출 파일(`pr.yml`, `release.yml`, `prune.yml`)과 `.github/config/ue.toml` 설정 파일만 둡니다.
+UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니다. 호출 저장소는 짧은 호출 파일(`pr.yml`, `release.yml`, `prune.yml`, `[screens]` 저장소는 `screens-cache.yml`)과 `.github/config/ue.toml` 설정 파일만 둡니다.
 
 구조와 실행 흐름은 [docs/diagrams](docs/diagrams/README.md)에 있습니다.
 
@@ -10,18 +10,19 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 |---|---|
 | `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python`) 및 squash 병합 |
 | `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
+| `.github/workflows/ue-screens-cache.yml` | 발행 뒤 화면 촬영용 셰이더 캐시 갱신. 셰이더 입력이 같으면 생략 |
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 (`ue.toml` 연동) |
 | `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
 | `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
 | `scripts/ue_config.py` | `.github/config/ue.toml` 파싱 및 스키마 검증 (`--no-check-uproject` 지원) |
-| `scripts/ue_changes.py` | PR 이 문서만 바꿨는지 판정 (`[changes]` 저장소만 생략) |
+| `scripts/ue_changes.py` | PR 의 언리얼 검사 생략(문서·파이썬만 변경) 판정 (`[changes]` 저장소만). 릴리스의 개발판 생략도 같은 규칙 |
 | `scripts/ue_python_tests.py` | `[python] tests` 명령 실행·결과 요약 |
 | `scripts/ue_init_repo.py` | 새 언리얼 프로젝트 초기 도입 파일(`ue.toml`, 호출 워크플로, `actionlint.yaml`, PR 양식) 생성 및 변수/시크릿 진단 |
 | `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드·이전 판 태그 결정 |
 | `scripts/ue_release_notes.py` | 이전 판 이후 병합된 PR 의 릴리즈 노트·화면 비교를 모아 Release 본문 생성 |
 | `scripts/ue_screens.py` | 게임 화면 촬영(`capture`)·기준 화면 비교(`check`)·교체(`accept`), 엔진 촬영 인자 정의 (`[screens]` 저장소만) |
-| `scripts/ue_screens_cache.py` | 화면 촬영용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`) |
+| `scripts/ue_screens_cache.py` | 화면 촬영용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`)·갱신 필요 판정(`fresh`) |
 | `scripts/ue_screens_run.ps1`, `scripts/ue_screens_container.ps1` | 러너에서 촬영 컨테이너 실행, 컨테이너 안 촬영 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
 | `scripts/ue_test_proof.py` | PR 테스트 통과 기록 저장(`record`)·배포 전 조회(`check`) |
@@ -75,19 +76,25 @@ max_strong_tile_ratio = 0.02  # 선택. 채널 차가 32 를 넘는 화소만 �
 # 선택. 이 경로만 바뀐 PR 은 검사 생략
 [changes]
 docs = ["docs/**", "**/*.md"]
+# 선택. 패키지에 들어가지 않는 파이썬 도구. 문서와 이 목록만 바뀌면 언리얼 검사·개발판 생략, 파이썬 테스트만 실행
+python_only = ["tools/**", "scripts/**"]
+# 선택. 언리얼 테스트·빌드가 읽는 경로. 하나라도 바뀌면 위 두 목록과 무관하게 전체 검사·배포
+unreal_inputs = ["tools/data/**", "docs/planning/**"]
 
 # 선택. PR 검사에서 차례로 실행할 파이썬 테스트 (셸 없이 실행)
 [python]
 tests = ["uvx --with pytest-xdist pytest -q -n auto tests"]
 ```
 
-## 문서만 바뀐 PR 과 파이썬 테스트
+## 변경 종류별 검사 생략과 파이썬 테스트
 
-CI 는 변경 종류로 테스트를 고르지 않습니다. 문서만 바뀌었으면 언리얼 검사·화면 촬영·파이썬 테스트를 모두 생략하고 병합하며, 그 밖에는 전부 돌립니다. 판정은 `plan` job 이 base 와 병합본의 차이(이름 변경은 삭제와 추가로 분리)로 하고, 워크플로 `paths` 필터는 쓰지 않습니다.
+CI 는 변경 종류로 테스트를 골라 돌리지 않습니다. 문서만 바뀌었으면 언리얼 검사·화면 촬영·파이썬 테스트를 모두 생략하고, 문서와 `python_only` 만 바뀌었으면 언리얼 검사·화면 촬영만 생략하며, 그 밖에는 전부 돌립니다. 판정은 `plan` job 이 base 와 병합본의 차이(이름 변경은 삭제와 추가로 분리)로 하고, 워크플로 `paths` 필터는 쓰지 않습니다.
 
 - 문서 생략 조건 (모두 참): PR 번호가 있음, `run_windows_test`·`clean_cache` 가 꺼짐, `[changes] docs` 가 있음, 바뀐 파일이 1개 이상, 모든 파일이 목록에 맞음.
-- 목록에 맞아도 전체 검사: 기준 화면 폴더(`[screens] baseline`) 아래 파일과 `titles` 파일(대소문자 무시), `.github/config/ue.toml`.
+- 파이썬 생략 조건 (모두 참): 위 조건에서 목록만 `docs` + `python_only` 로 넓힘, `python_only` 와 `[python] tests` 가 있음.
+- 목록에 맞아도 전체 검사: `unreal_inputs` 에 맞는 파일(대소문자 무시), 기준 화면 폴더(`[screens] baseline`) 아래 파일과 `titles` 파일(대소문자 무시), `.github/config/ue.toml`.
 - 글롭은 `**`(0개 이상 폴더)와 `*`(`/` 를 넘지 않음)만 해석하고 대소문자를 구분합니다. 나머지 문자는 그대로 비교합니다.
+- `python_only`·`unreal_inputs` 는 새 키라, 이 판보다 앞선 `v1` 은 오류로 거부합니다. `v1` 이 옮겨진 뒤 추가합니다.
 - 모르면 전체를 돕니다. 변경 목록 조회에 실패하면 검사가 실패해 병합되지 않습니다.
 - `test-python` 은 `runners.light` 러너에서 20분 안에 돌고, 시크릿·서브모듈·LFS 없이 읽기 권한만 씁니다. 명령 하나가 실패해도 나머지를 실행합니다. `uv` 가 없으면 설치합니다.
 
@@ -107,7 +114,42 @@ uv run --script scripts/ue_screens.py accept 01_main 05_devices --repo ../MyGame
 ```
 
 - 채널별 밝기 차가 16을 넘는 화소를 다른 화소로 세고, 전체 비율과 32×32 칸 비율 중 하나라도 한계를 넘으면 바뀐 것으로 봅니다. 촬영한 PNG 도 기준과 같은 JPEG(품질 88)로 바꾼 뒤 비교합니다.
-- 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. 기본 브랜치 발행이 끝난 뒤 `screens-cache` job 이 갱신하고, PR 은 사본만 씁니다. 이 job 이 실패해도 발행 결과는 바뀌지 않지만, 끝날 때까지 Windows 러너와 다음 발행이 기다립니다.
+- 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. PR 은 사본만 쓰고, 갱신은 기본 브랜치 발행 뒤의 별도 실행이 합니다.
+
+### 셰이더 캐시 갱신
+
+`publish` job 이 끝에서 `gh workflow run screens-cache.yml` 을 요청하고 릴리스는 바로 끝납니다. 요청이 실패하면(호출 파일 없음, 권한 없음) 경고만 남기고 발행은 성공합니다. `[screens]` 저장소는 다음 두 가지를 둡니다.
+
+`release.yml` 의 `jobs.release.permissions` 에 `actions: write` 추가, 그리고 `.github/workflows/screens-cache.yml`:
+
+```yaml
+name: screens-cache
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  screens-cache:
+    uses: E4-Unreal/workflows-unreal/.github/workflows/ue-screens-cache.yml@v1
+    permissions:
+      contents: read
+    with:
+      registry: ${{ vars.UE_REGISTRY }}
+      workflows_ref: v1
+    secrets:
+      UE_REGISTRY_USER: ${{ secrets.UE_REGISTRY_USER }}
+      UE_REGISTRY_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+      # 비공개 서브모듈이 있는 저장소만
+      SUBMODULES_TOKEN: ${{ secrets.SUBMODULES_TOKEN }}
+```
+
+- 갱신 전에 셰이더 입력의 해시를 비교합니다. 입력은 git 트리의 `*.usf`·`*.ush`·`*.uasset`·`*.umap`·`*.uproject`·`*.uplugin`·모든 `Config/` 폴더 파일, `[screens]` 값, 서브모듈 커밋, 컨테이너 이미지 ID 입니다.
+- 해시가 같고 저장한 지 7일 이내면 빌드·촬영을 생략합니다. 키(`screens-ddc\<저장소>.key.json`)는 캐시 교체에 성공한 뒤에만 쓰고, 판정에 실패하면 갱신합니다.
+- C++ 만 고쳐 새 셰이더 조합이 생기면 최대 7일 동안 PR 촬영이 그 조합을 다시 컴파일합니다(화면 판정은 그대로).
+- 갱신이 실패해도 PR 검사는 옛 캐시로 동작합니다. 바로 다시 돌리려면 `gh workflow run screens-cache.yml` 을 실행합니다.
 
 ## 새 프로젝트 도입
 
@@ -129,14 +171,14 @@ python3 scripts/ue_init_repo.py \
   - PR 본문의 `## 릴리즈 노트` 절에 `- 추가: …`, `- 개선: …`, `- 수정: …`, `- 제거: …` 형식으로 적은 줄을 분류별로 옮깁니다. 절이 없으면 PR 제목으로 대신합니다(`feat`→추가, `fix`→수정, `perf`·`refactor`→개선, 그 밖은 PR 목록에만). PR 이 30개를 넘으면 제목만 적습니다.
   - PR 본문의 `## 화면 비교` 절은 최근 PR 부터 최대 10쌍을 옮기고, 같은 저장소 `docs/ui/changes/` 이미지 주소의 ref 를 병합 커밋 sha 로 바꿉니다.
   - `[screens]` 저장소는 두 판 사이에 바뀐 기준 화면의 이전·이후를 `화면 비교` 맨 앞에 자동으로 싣습니다. PR 본문의 `## 화면 비교` 와 합쳐 최대 10개이고, 넘는 장면은 이름만 적습니다.
-  - 호출 저장소 `release.yml` 의 `jobs.release.permissions` 에 `contents: write` 와 `pull-requests: read` 가 필요합니다. 비공개 저장소에서 `pull-requests: read` 가 없으면 PR 제목만 나오며, 조회에 실패해도 다운로드 절은 발행됩니다.
+  - 호출 저장소 `release.yml` 의 `jobs.release.permissions` 에 `contents: write` 와 `pull-requests: read` 가 필요합니다(`[screens]` 저장소는 `actions: write` 도). 비공개 저장소에서 `pull-requests: read` 가 없으면 PR 제목만 나오며, 조회에 실패해도 다운로드 절은 발행됩니다.
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
 - **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
 - **UBT 캐시 OS 별 설정**: `[cache] ubt` 는 `true`(모두)·`false`(모두 끔) 외에 타겟 배열을 받습니다. 캐시 복사가 컴파일 단축보다 오래 걸리는 OS 만 끌 때 씁니다(예: Win64 를 빼고 `["Linux"]`).
 - **Win64 PR 검사**: `[ci] targets` 에 `"Win64"` 를 넣으면 PR 에서 Linux 와 나란히 Win64 에디터 빌드·NullRHI 테스트를 돌리고, 둘 다 통과해야 병합합니다. Windows 러너가 한 대라 새 프로젝트 기본값은 `["Linux"]` 입니다.
 - **배포 테스트 생략**: PR 테스트가 통과하면 OS 별로 러너 로컬 캐시(`/ue-ddc/proof/`, `<windows_cache_root>\proof\`)에 기록을 남깁니다. 배포 때 소스 트리·UE 이미지·`test_filter`·공용 워크플로 커밋이 모두 같은 기록이 있으면 자동화 테스트만 건너뛰고 원래 PR 실행 주소를 요약에 남깁니다(에디터 컴파일·패키징은 그대로). 기록이 없거나 30일이 지났거나 `clean_cache = true` 면 배포에서 테스트합니다. 기록은 러너 노드별이라 PR 과 배포가 다른 노드에서 돌면 다시 테스트합니다.
-- **개발판 생략**: 기본 브랜치 push 에서 가장 가까운 조상 릴리스 태그(정식판·개발판) 이후 바뀐 파일이 모두 `docs/`, `.github/workflows/`, `*.md`(모든 폴더) 이면 개발판을 만들지 않습니다. 기준 태그가 없거나 비교에 실패하면 배포하며, 정식판·수동 실행·이미 배포된 커밋의 재실행에는 적용하지 않습니다. 테스트나 패키지가 `.md` 파일을 읽는 프로젝트라면 그 변경만으로는 개발판이 나오지 않는 점에 주의합니다.
+- **개발판 생략**: 기본 브랜치 push 에서 가장 가까운 조상 릴리스 태그(정식판·개발판) 이후 바뀐 파일이 모두 문서면 개발판을 만들지 않습니다. 문서는 `[changes]` 가 있으면 PR 검사와 같은 규칙(`docs` + `python_only`, `unreal_inputs`·기준 화면·`ue.toml` 제외)에 `.github/workflows/` 를 더한 것이고, 절이 없으면 `docs/`, `.github/workflows/`, `*.md`(모든 폴더)입니다. 실행 요약에 비교한 태그와 문서 밖 첫 변경 경로를 적습니다. 기준 태그가 없거나 비교에 실패하면 배포하며, 정식판·수동 실행·이미 배포된 커밋의 재실행에는 적용하지 않습니다. 테스트나 패키지가 `.md` 파일을 읽는 프로젝트라면 그 변경만으로는 개발판이 나오지 않는 점에 주의합니다.
 - **컴파일 병렬도**: UBT 가 코어 수와 액션당 메모리(2 GB)로 정합니다. 예전 `engine.max_parallel_actions` 는 효과가 없어 더 쓰지 않으며, 기존 `ue.toml` 에 남아 있어도 오류는 나지 않습니다.
 - **Git LFS & 비공개 서브모듈**: `lfs = true`(기본값)로 체크아웃하며, `SUBMODULES_TOKEN` 선택 시크릿을 주면 비공개 플러그인 서브모듈까지 체크아웃한 뒤 컨테이너 실행 전 자격증명 헤더를 제거합니다.
 

@@ -104,6 +104,7 @@ jobs:
           NEXT: ${{ steps.ver.outputs.next }}
           LABEL: ${{ steps.ver.outputs.label }}
           IS_RELEASE: ${{ steps.ver.outputs.is_release }}
+          CONFIG_JSON: ${{ steps.cfg.outputs.config }}
         run: python3 .ue-workflows/scripts/ue_release_plan.py --repo . --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 엔진 버전 및 타겟 해석
@@ -758,7 +759,7 @@ jobs:
       && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-win64.result == 'success') }}
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 20
-    # permissions 생략: 호출 쪽 권한 상속(contents: write 필수, pull-requests: read 선택). 여기서 요구하면 권한을 주지 않은 호출 저장소는 시작부터 실패
+    # permissions 생략: 호출 쪽 권한 상속(contents: write 필수, pull-requests: read·actions: write 선택). 여기서 요구하면 권한을 주지 않은 호출 저장소는 시작부터 실패
     steps:
       - name: 공용 스크립트 체크아웃
         uses: actions/checkout@v4
@@ -880,125 +881,17 @@ jobs:
               --keep "$KEEP_DEV"
           fi
 
-  # 발행 결과를 기다리게 하거나 바꾸지 않도록 분리한 job. PR 촬영이 사본으로 쓸 셰이더 캐시 갱신
-  screens-cache:
-    needs: [plan, publish]
-    if: >-
-      ${{ !cancelled()
-      && needs.publish.result == 'success'
-      && fromJSON(needs.plan.outputs.config).screens.map != ''
-      && fromJSON(needs.plan.outputs.config).cache_ddc
-      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') }}
-    runs-on: ${{ needs.plan.outputs.runner_windows }}
-    timeout-minutes: 150
-    continue-on-error: true
-    permissions:
-      contents: read
-    # 빌드 job 과 그룹을 나눠, 대기 중인 배포 빌드를 취소시키지 않게 함
-    concurrency:
-      group: ue-screens-cache-${{ github.repository }}
-      cancel-in-progress: false
-    steps:
-      - name: 공용 스크립트 체크아웃
-        uses: actions/checkout@v4
-        with:
-          repository: E4-Unreal/workflows-unreal
-          ref: ${{ inputs.workflows_ref }}
-          path: .ue-workflows
-          persist-credentials: false
-
-      - name: git-lfs 준비
-        if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not (Get-Command git-lfs -ErrorAction SilentlyContinue)) {
-            $ver = "3.6.1"
-            $zip = Join-Path $env:RUNNER_TEMP "git-lfs.zip"
-            $dir = Join-Path $env:RUNNER_TEMP "git-lfs-bin"
-            Invoke-WebRequest -Uri "https://github.com/git-lfs/git-lfs/releases/download/v${ver}/git-lfs-windows-amd64-v${ver}.zip" -OutFile $zip
-            Expand-Archive -Path $zip -DestinationPath $dir -Force
-            $exeDir = Split-Path -Parent (Get-ChildItem -Path $dir -Recurse -Filter "git-lfs.exe" | Select-Object -First 1 -ExpandProperty FullName)
-            $exeDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-            $env:PATH = "$exeDir;$env:PATH"
-            git lfs install --skip-repo
-          }
-
-      - name: 대상 저장소 체크아웃
-        uses: actions/checkout@v4
-        with:
-          path: app
-          lfs: ${{ fromJSON(needs.plan.outputs.config).lfs }}
-          submodules: false
-          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-
-      - name: 서브모듈 갱신 및 자격증명 제거
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          git -C app submodule update --init --recursive
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C app config --unset-all http.https://github.com/.extraheader 2>$null
-          git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
-          $global:LASTEXITCODE = 0
-
-      - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
-        shell: pwsh
+      # 셰이더 캐시 갱신은 별도 실행. 여기서 기다리면 다음 발행이 이 동시성 그룹에 막힘
+      - name: 화면 캐시 갱신 요청
+        if: >-
+          ${{ fromJSON(needs.plan.outputs.config).screens.map != ''
+          && fromJSON(needs.plan.outputs.config).cache_ddc
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') }}
         env:
-          IMAGE: ${{ needs.plan.outputs.windows_image }}
-          REGISTRY: ${{ inputs.registry }}
-          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
-          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
-          $ErrorActionPreference = "Stop"
-          docker image inspect $env:IMAGE *> $null
-          if ($LASTEXITCODE -ne 0) {
-            $regHost = $env:REGISTRY.Split('/')[0]
-            $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            docker pull $env:IMAGE
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: 에디터 빌드 및 화면 촬영
-        timeout-minutes: 100
-        shell: pwsh
-        env:
-          IMAGE: ${{ needs.plan.outputs.windows_image }}
-          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
-          CONFIG_JSON: ${{ needs.plan.outputs.config }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          SCREENS_DIR: ${{ runner.temp }}\ue-screens
-        run: |
-          & .ue-workflows/scripts/ue_screens_run.ps1 -Build -FreshIfLarge
-          exit $LASTEXITCODE
-
-      - name: 셰이더 캐시 교체
-        timeout-minutes: 20
-        shell: pwsh
-        env:
-          CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          SCREENS_DIR: ${{ runner.temp }}\ue-screens
-        run: |
-          $result = uv run --script .ue-workflows/scripts/ue_screens_cache.py save `
-            --root $env:CACHE_ROOT `
-            --repo-name $env:REPO_NAME `
-            --work "$env:SCREENS_DIR\ddc"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $saved = $result | ConvertFrom-Json
-          $line = "화면 촬영 셰이더 캐시: {0:N2} GB, 저장 {1}초" -f ($saved.bytes / 1GB), $saved.seconds
-          Write-Host $line
-          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
-      - name: 촬영 컨테이너·캐시 사본 정리
-        if: ${{ always() }}
-        shell: pwsh
-        env:
-          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
-          SCREENS_DIR: ${{ runner.temp }}\ue-screens
-        run: |
-          docker rm -f "$env:CONTAINER_BASE-screens" *> $null
-          Remove-Item -Recurse -Force "$env:SCREENS_DIR\ddc" -ErrorAction SilentlyContinue
-          # 이미 없으면 정상
-          $global:LASTEXITCODE = 0
+          if ! gh workflow run screens-cache.yml -R "$REPO" --ref "$BRANCH"; then
+            echo "::warning title=screens-cache::화면 캐시 갱신 요청 실패. 호출 저장소의 .github/workflows/screens-cache.yml 과 release job 의 actions: write 권한 필요"
+          fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PR 이 문서만 바꿨는지 판정하는 CLI. 판정이 애매하면 전체 검사(docs_only=false)."""
+"""PR 의 언리얼 검사 생략(문서·파이썬만 변경) 판정 CLI. 판정이 애매하면 전체 검사."""
 
 from __future__ import annotations
 
@@ -55,13 +55,23 @@ def _is_screen_input(path: str, screens: dict[str, Any]) -> bool:
     return name == screens["titles"].casefold() or f"{name}/".startswith(f"{baseline}/")
 
 
-def full_reason(files: list[str], config: dict[str, Any]) -> str:
-    """전체 검사가 필요한 이유. 문서만 바뀌었으면 빈 문자열."""
+def full_reason(files: list[str], config: dict[str, Any], *, python_only: bool = False) -> str:
+    """전체 검사가 필요한 이유. 문서만(python_only 면 파이썬 도구 포함) 바뀌었으면 빈 문자열."""
     if not files:
         return "바뀐 파일 없음"
-    patterns = [glob_regex(pattern) for pattern in config["changes_docs"]]
+    allowed = list(config["changes_docs"])
+    if python_only:
+        allowed += config.get("changes_python_only", [])
+    patterns = [glob_regex(pattern) for pattern in allowed]
+    # 안전 목록이라 대소문자 무시
+    inputs = [
+        re.compile(glob_regex(pattern).pattern, re.IGNORECASE)
+        for pattern in config.get("changes_unreal_inputs", [])
+    ]
     screens = config.get("screens")
     for path in files:
+        if any(pattern.fullmatch(path) for pattern in inputs):
+            return f"언리얼 검사 입력 변경: {path!r}"
         if path.casefold() == CONFIG_PATH:
             return f"검사 설정 변경: {path!r}"
         if screens and _is_screen_input(path, screens):
@@ -74,14 +84,14 @@ def full_reason(files: list[str], config: dict[str, Any]) -> str:
 def build_parser() -> argparse.ArgumentParser:
     """CLI 인자 파서 생성."""
     parser = argparse.ArgumentParser(
-        description="PR 이 문서만 바꿨는지 판정",
+        description="PR 의 언리얼 검사 생략 여부 판정",
         epilog="예: python3 ue_changes.py --repo app --config-env CONFIG_JSON --base <sha> "
         "--pr-number 7 --github-output $GITHUB_OUTPUT (종료 코드: 0 판정, 1 실패, 2 사용법 오류)",
     )
     parser.add_argument("--repo", type=Path, required=True, help="병합된 대상 저장소 경로")
     parser.add_argument("--config-env", required=True, help="설정 JSON 을 담은 환경 변수 이름")
     parser.add_argument("--base", required=True, help="비교 기준 커밋 sha")
-    parser.add_argument("--github-output", type=Path, required=True, help="docs_only 를 쓸 파일")
+    parser.add_argument("--github-output", type=Path, required=True, help="docs_only·unreal_skip 을 쓸 파일")
     parser.add_argument("--pr-number", default="", help="PR 번호 (빈 값이면 전체 검사)")
     parser.add_argument("--force-full", action="store_true", help="항상 전체 검사")
     return parser
@@ -93,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         config = json.loads(os.environ[args.config_env])
+        files: list[str] = []
         if not args.pr_number:
             reason = "PR 번호 없음"
         elif args.force_full:
@@ -100,7 +111,12 @@ def main(argv: list[str] | None = None) -> int:
         elif not config.get("changes_docs"):
             reason = "[changes] docs 설정 없음"
         else:
-            reason = full_reason(changed_files(args.repo, args.base), config)
+            files = changed_files(args.repo, args.base)
+            reason = full_reason(files, config)
+        unreal_skip = not reason
+        # 파이썬 테스트가 없으면 아무 검사 없이 병합되므로 생략하지 않음
+        if files and reason and config.get("changes_python_only") and config.get("python_tests"):
+            unreal_skip = not full_reason(files, config, python_only=True)
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr.decode("utf-8", "replace").strip()
         print(f"::error title=ue_changes::변경 목록 조회 실패: {detail}", file=sys.stderr)
@@ -109,10 +125,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error title=ue_changes::변경 분류 실패: {exc!r}", file=sys.stderr)
         return 1
 
-    result = f"docs_only={'false' if reason else 'true'}"
+    results = [
+        f"docs_only={'false' if reason else 'true'}",
+        f"unreal_skip={'true' if unreal_skip else 'false'}",
+    ]
     with args.github_output.open("a", encoding="utf-8") as fh:
-        fh.write(f"{result}\n")
-    print(f"{result} ({reason or '문서만 변경'})", file=sys.stderr)
+        fh.write("".join(f"{line}\n" for line in results))
+    why = "문서만 변경" if not reason else "문서·파이썬만 변경" if unreal_skip else reason
+    print(f"{' '.join(results)} ({why})", file=sys.stderr)
     return 0
 
 

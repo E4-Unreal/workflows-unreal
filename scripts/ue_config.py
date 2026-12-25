@@ -34,7 +34,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
     "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
-    "changes": {"docs"},
+    "changes": {"docs", "python_only", "unreal_inputs"},
     "python": {"tests"},
 }
 
@@ -274,6 +274,9 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         config["screens"] = _screens(raw, ci_targets)
     if "changes" in raw:
         config["changes_docs"] = _require_entries(raw, "changes", "docs")
+        for key in ("python_only", "unreal_inputs"):
+            if key in raw["changes"]:
+                config[f"changes_{key}"] = _require_entries(raw, "changes", key)
     if "python" in raw:
         config["python_tests"] = _require_entries(raw, "python", "tests")
     return config

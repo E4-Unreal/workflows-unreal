@@ -1,0 +1,227 @@
+name: UE Screens Cache (화면 촬영 셰이더 캐시 갱신)
+
+# 발행(ue-release.yml) 뒤 호출 저장소의 screens-cache.yml 로 실행. PR 촬영이 사본으로 쓸 셰이더 캐시 갱신
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: UE 컨테이너 레지스트리 경로
+        required: true
+        type: string
+      workflows_ref:
+        description: 보조 스크립트를 받을 E4-Unreal/workflows-unreal ref
+        required: false
+        type: string
+        default: v1
+      runner_light:
+        description: 경량 작업 러너 라벨
+        required: false
+        type: string
+        default: arc-linux-low
+    secrets:
+      UE_REGISTRY_USER:
+        required: true
+      UE_REGISTRY_TOKEN:
+        required: true
+      SUBMODULES_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    # 캐시 원본은 기본 브랜치 전용
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') }}
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 10
+    outputs:
+      config: ${{ steps.cfg.outputs.config }}
+      windows_image: ${{ steps.resolve.outputs.windows_image }}
+      runner_windows: ${{ fromJSON(steps.cfg.outputs.config).runner_windows }}
+    steps:
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: ue.toml 검증
+        id: cfg
+        run: python3 .ue-workflows/scripts/ue_config.py --repo . --github-output "$GITHUB_OUTPUT"
+
+      - name: 엔진 버전 해석
+        id: resolve
+        env:
+          CONFIG_JSON: ${{ steps.cfg.outputs.config }}
+          REGISTRY: ${{ inputs.registry }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, pathlib, re, sys
+
+          cfg = json.loads(os.environ["CONFIG_JSON"])
+          data = json.loads(pathlib.Path(cfg["uproject"]).read_text(encoding="utf-8"))
+          assoc = str(data.get("EngineAssociation", "")).strip()
+          if not re.fullmatch(r"\d+\.\d+(\.\d+)?", assoc):
+              sys.stderr.write(f"지원하지 않는 EngineAssociation: {assoc!r}\n")
+              sys.exit(1)
+
+          reg = os.environ["REGISTRY"].strip()
+          print(f"windows_image={reg}:{cfg['windows_variant']}-windows-{assoc}")
+          PY
+
+  # 기본 브랜치가 아니라 plan 이 건너뛰어지면 함께 건너뜀
+  # workflow_check: allow skipped-propagation
+  screens-cache:
+    needs: plan
+    if: >-
+      ${{ fromJSON(needs.plan.outputs.config).screens.map != ''
+      && fromJSON(needs.plan.outputs.config).cache_ddc }}
+    runs-on: ${{ needs.plan.outputs.runner_windows }}
+    timeout-minutes: 150
+    continue-on-error: true
+    # 빌드 job 과 그룹을 나눠, 대기 중인 배포 빌드를 취소시키지 않게 함
+    concurrency:
+      group: ue-screens-cache-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: git-lfs 준비
+        if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command git-lfs -ErrorAction SilentlyContinue)) {
+            $ver = "3.6.1"
+            $zip = Join-Path $env:RUNNER_TEMP "git-lfs.zip"
+            $dir = Join-Path $env:RUNNER_TEMP "git-lfs-bin"
+            Invoke-WebRequest -Uri "https://github.com/git-lfs/git-lfs/releases/download/v${ver}/git-lfs-windows-amd64-v${ver}.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $exeDir = Split-Path -Parent (Get-ChildItem -Path $dir -Recurse -Filter "git-lfs.exe" | Select-Object -First 1 -ExpandProperty FullName)
+            $exeDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$exeDir;$env:PATH"
+            git lfs install --skip-repo
+          }
+
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          path: app
+          lfs: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+          submodules: false
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+
+      - name: 서브모듈 갱신 및 자격증명 제거
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git -C app submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C app config --unset-all http.https://github.com/.extraheader 2>$null
+          git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
+          $global:LASTEXITCODE = 0
+
+      - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          REGISTRY: ${{ inputs.registry }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          docker image inspect $env:IMAGE *> $null
+          if ($LASTEXITCODE -ne 0) {
+            $regHost = $env:REGISTRY.Split('/')[0]
+            $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            docker pull $env:IMAGE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: 셰이더 입력 키 비교
+        id: key
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $imageId = docker image inspect --format '{{.Id}}' $env:IMAGE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = uv run --script .ue-workflows/scripts/ue_screens_cache.py fresh `
+            --root $env:CACHE_ROOT `
+            --repo-name $env:REPO_NAME `
+            --repo app `
+            --config-env CONFIG_JSON `
+            --image-id $imageId `
+            --github-output $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $checked = $result | ConvertFrom-Json
+          $line = if ($checked.fresh) { "화면 촬영 셰이더 캐시 최신, 갱신 생략" } else { "화면 촬영 셰이더 캐시 갱신: $($checked.reason)" }
+          Write-Host $line
+          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 에디터 빌드 및 화면 촬영
+        if: ${{ steps.key.outputs.fresh != 'true' }}
+        timeout-minutes: 100
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+        run: |
+          & .ue-workflows/scripts/ue_screens_run.ps1 -Build -FreshIfLarge
+          exit $LASTEXITCODE
+
+      - name: 셰이더 캐시 교체
+        if: ${{ steps.key.outputs.fresh != 'true' }}
+        timeout-minutes: 20
+        shell: pwsh
+        env:
+          CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+          CACHE_KEY: ${{ steps.key.outputs.key }}
+        run: |
+          $result = uv run --script .ue-workflows/scripts/ue_screens_cache.py save `
+            --root $env:CACHE_ROOT `
+            --repo-name $env:REPO_NAME `
+            --work "$env:SCREENS_DIR\ddc" `
+            --key $env:CACHE_KEY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $saved = $result | ConvertFrom-Json
+          $line = "화면 촬영 셰이더 캐시: {0:N2} GB, 저장 {1}초" -f ($saved.bytes / 1GB), $saved.seconds
+          Write-Host $line
+          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 촬영 컨테이너·캐시 사본 정리
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+        run: |
+          docker rm -f "$env:CONTAINER_BASE-screens" *> $null
+          Remove-Item -Recurse -Force "$env:SCREENS_DIR\ddc" -ErrorAction SilentlyContinue
+          # 이미 없으면 정상
+          $global:LASTEXITCODE = 0

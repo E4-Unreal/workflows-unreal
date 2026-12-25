@@ -15,7 +15,7 @@ on:
       runner:
         description: Windows Docker 빌드 러너 라벨
         required: false
-        default: vm-windows-xlarge
+        default: vm-windows-2xlarge
         type: string
       registry:
         description: 대상 컨테이너 레지스트리 경로 (비우면 vars.UE_REGISTRY)
@@ -56,7 +56,7 @@ on:
       runner:
         description: Windows Docker 빌드 러너 라벨
         required: false
-        default: vm-windows-xlarge
+        default: vm-windows-2xlarge
         type: string
       registry:
         description: 대상 컨테이너 레지스트리 경로
@@ -102,7 +102,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'vm-windows-xlarge' }}
+    runs-on: ${{ inputs.runner || 'vm-windows-2xlarge' }}
     timeout-minutes: 2880
     steps:
       - name: 도구 확인 및 ue4-docker 설치

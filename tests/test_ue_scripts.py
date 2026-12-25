@@ -1893,6 +1893,234 @@ def test_ue_screens_cache_guards(
     assert error.value.code == 2
 
 
+CACHE_SCREENS = {"map": "/Game/M", "exec": "Capture {out}"}
+
+
+def _cache_app(repo: Path) -> Path:
+    _tagged_repo(
+        repo,
+        {
+            "Game/Game.uproject": "1",
+            "Game/Config/DefaultEngine.ini": "1",
+            "Game/Content/M.uasset": "1",
+            "Game/Shaders/a.usf": "1",
+            "Game/Source/A.cpp": CODE_TEXT,
+        },
+    )
+    return repo
+
+
+def _fresh(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    image: str = "sha256:one",
+    screens: dict[str, str] = CACHE_SCREENS,
+) -> dict[str, Any]:
+    output = tmp_path / "out.txt"
+    output.unlink(missing_ok=True)
+    monkeypatch.setenv("UE_TEST_CACHE_CONFIG", json.dumps({"screens": screens}))
+    args = ["fresh", "--root", str(tmp_path / "cache"), "--repo-name", "game"]
+    args += ["--repo", str(tmp_path / "app"), "--config-env", "UE_TEST_CACHE_CONFIG"]
+    args += [f"--image-id={image}", "--github-output", str(output)]
+    assert ue_screens_cache.main(args) == 0
+    result = dict(json.loads(capsys.readouterr().out))
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert f"fresh={str(result['fresh']).lower()}" in lines
+    assert f"key={result['key']}" in lines
+    return result
+
+
+def _save_key(tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> int:
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    (work / "a.bin").write_bytes(b"ddc")
+    args = ["save", "--root", str(tmp_path / "cache"), "--repo-name", "game"]
+    # 워크플로와 같은 단일 토큰 형식. 빈 키도 인자로 전달
+    code = ue_screens_cache.main([*args, "--work", str(work), f"--key={key}"])
+    capsys.readouterr()
+    return code
+
+
+@pytest.fixture
+def cached_app(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """캐시와 키를 한 번 저장한 저장소."""
+    repo = _cache_app(tmp_path / "app")
+    first = _fresh(tmp_path, capsys, monkeypatch)
+    assert first["fresh"] is False and first["key"]
+    assert _save_key(tmp_path, capsys, first["key"]) == 0
+    return repo
+
+
+def test_ue_screens_cache_fresh_same_key(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _fresh(tmp_path, capsys, monkeypatch)["fresh"] is True
+
+
+@pytest.mark.parametrize(
+    ("rel", "fresh"),
+    [
+        pytest.param("Game/Shaders/a.usf", False, id="shader"),
+        pytest.param("Game/Shaders/b.USH", False, id="shader-header"),
+        pytest.param("Game/Content/M.uasset", False, id="asset"),
+        pytest.param("Game/Content/N.umap", False, id="map"),
+        pytest.param("Game/Game.uproject", False, id="project"),
+        pytest.param("Game/Plugins/P/P.uplugin", False, id="plugin"),
+        pytest.param("Game/Config/DefaultEngine.ini", False, id="nested-config"),
+        pytest.param("Game/Source/A.cpp", True, id="cpp-only"),
+        pytest.param("docs/a.md", True, id="docs-only"),
+    ],
+)
+def test_ue_screens_cache_fresh_by_changed_file(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    rel: str,
+    fresh: bool,
+) -> None:
+    _commit(cached_app, {rel: "changed"})
+    assert _fresh(tmp_path, capsys, monkeypatch)["fresh"] is fresh
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"image": "sha256:two"}, {"screens": {**CACHE_SCREENS, "map": "/Game/Other"}}],
+    ids=["image", "screens"],
+)
+def test_ue_screens_cache_fresh_by_setting(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, Any],
+) -> None:
+    assert _fresh(tmp_path, capsys, monkeypatch, **change)["fresh"] is False
+
+
+def test_ue_screens_cache_fresh_by_submodule(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child = tmp_path / "child"
+    _tagged_repo(child, {"a.txt": "1"})
+    _git(cached_app, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "Plugins/S")
+    _commit(cached_app, {})
+    added = _fresh(tmp_path, capsys, monkeypatch)
+    assert added["fresh"] is False
+    assert _save_key(tmp_path, capsys, added["key"]) == 0
+
+    checkout = cached_app / "Plugins/S"
+    _commit(checkout, {"a.txt": "2"})
+    _commit(cached_app, {})
+    assert _fresh(tmp_path, capsys, monkeypatch)["fresh"] is False
+
+
+@pytest.mark.parametrize(
+    ("age_days", "fresh"),
+    [(6.9, True), (7.1, False), (-1.0, False)],
+    ids=["within", "expired", "future"],
+)
+def test_ue_screens_cache_fresh_by_age(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    age_days: float,
+    fresh: bool,
+) -> None:
+    later = time.time() + age_days * 86400
+    monkeypatch.setattr(ue_screens_cache, "now", lambda: later)
+    assert _fresh(tmp_path, capsys, monkeypatch)["fresh"] is fresh
+
+
+@pytest.mark.parametrize("damage", ["no-key", "corrupt-key", "no-cache"])
+def test_ue_screens_cache_fresh_needs_key_and_cache(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    key_file = tmp_path / "cache/screens-ddc/game.key.json"
+    if damage == "no-key":
+        key_file.unlink()
+    elif damage == "corrupt-key":
+        key_file.write_text("[", encoding="utf-8")
+    else:
+        shutil.rmtree(tmp_path / "cache/screens-ddc/game")
+    assert _fresh(tmp_path, capsys, monkeypatch)["fresh"] is False
+
+
+def test_ue_screens_cache_fresh_failure_refreshes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "app").mkdir()  # git 저장소 아님
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    result = _fresh(tmp_path, capsys, monkeypatch)
+    assert result["fresh"] is False and result["key"] == ""
+
+
+def test_ue_screens_cache_empty_image_id_refreshes(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _fresh(tmp_path, capsys, monkeypatch, image="")
+    assert result["fresh"] is False and result["key"] == ""
+
+
+def test_ue_screens_cache_failed_save_keeps_old_key(
+    tmp_path: Path,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key_file = tmp_path / "cache/screens-ddc/game.key.json"
+    before = key_file.read_bytes()
+
+    def broken(source: Path, target: Path) -> None:
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(ue_screens_cache, "sleep", lambda seconds: None)
+    monkeypatch.setattr(ue_screens_cache, "shutil", Namespace(copytree=broken, rmtree=shutil.rmtree))
+    assert _save_key(tmp_path, capsys, "new-key") == 1
+    assert key_file.read_bytes() == before
+
+
+def test_ue_screens_cache_save_without_key_drops_old_key(
+    tmp_path: Path, cached_app: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _save_key(tmp_path, capsys, "") == 0
+    assert not (tmp_path / "cache/screens-ddc/game.key.json").exists()
+
+
+def test_ue_screens_cache_workflow_order() -> None:
+    """키 판정 뒤에만 빌드·저장, 저장은 판정 키 사용."""
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-screens-cache.yml").read_text(
+        encoding="utf-8"
+    )
+    assert text.index("ue_screens_cache.py fresh") < text.index("ue_screens_run.ps1")
+    assert text.count("if: ${{ steps.key.outputs.fresh != 'true' }}") == 2
+    # PowerShell 은 빈 변수를 인자에서 빼므로 `이름=값` 한 토큰 필요
+    assert '"--key=$env:CACHE_KEY"' in text
+    assert '"--image-id=$imageId"' in text
+    assert "continue-on-error" not in text
+    release = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
+    assert "gh workflow run screens-cache.yml" in release
+    assert "\n  screens-cache:\n" not in release
+
+
 def _head(repo: Path) -> str:
     command = ["git", "-C", str(repo), "rev-parse", "HEAD"]
     done = subprocess.run(command, capture_output=True, encoding="utf-8", check=True, timeout=30)
@@ -2081,7 +2309,7 @@ def _classify(
 
 def test_ue_changes_docs_only(tmp_path: Path) -> None:
     change = {"README.md": "y", "docs/a/b.png": "p", "docs/한글 문서.txt": "k"}
-    assert _classify(tmp_path, change) == "docs_only=true"
+    assert _classify(tmp_path, change) == "docs_only=true\nunreal_skip=true"
 
 
 @pytest.mark.parametrize(
@@ -2097,12 +2325,12 @@ def test_ue_changes_docs_only(tmp_path: Path) -> None:
     ids=["empty", "code", "baseline", "baseline-case", "titles", "config"],
 )
 def test_ue_changes_needs_full(tmp_path: Path, change: dict[str, str]) -> None:
-    assert _classify(tmp_path, change) == "docs_only=false"
+    assert _classify(tmp_path, change) == "docs_only=false\nunreal_skip=false"
 
 
 def test_ue_changes_code_moved_into_docs(tmp_path: Path) -> None:
     rename = ("Source/A.cpp", "docs/A.cpp")
-    assert _classify(tmp_path, {}, rename=rename) == "docs_only=false"
+    assert _classify(tmp_path, {}, rename=rename) == "docs_only=false\nunreal_skip=false"
 
 
 @pytest.mark.parametrize(
@@ -2117,13 +2345,13 @@ def test_ue_changes_code_moved_into_docs(tmp_path: Path) -> None:
 def test_ue_changes_full_by_condition(
     tmp_path: Path, config: dict[str, Any], extra: tuple[str, ...], pr: str
 ) -> None:
-    assert _classify(tmp_path, {"README.md": "y"}, config, *extra, pr=pr) == "docs_only=false"
+    assert _classify(tmp_path, {"README.md": "y"}, config, *extra, pr=pr) == "docs_only=false\nunreal_skip=false"
 
 
 def test_ue_changes_without_screens_section(tmp_path: Path) -> None:
     config = {"changes_docs": ["docs/**"]}
     change = {"docs/ui/screens/01_main.png": "p"}
-    assert _classify(tmp_path, change, config) == "docs_only=true"
+    assert _classify(tmp_path, change, config) == "docs_only=true\nunreal_skip=true"
 
 
 def test_ue_changes_git_failure_is_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2214,3 +2442,162 @@ def test_ue_ci_python_job_has_no_secrets() -> None:
     lines = permissions.strip().splitlines()
     assert len(lines) == 1 and lines[0].split("#")[0].strip() == "contents: read"
     assert "timeout-minutes: 20" in job
+
+
+PYTHON_CONFIG = {
+    "changes_docs": ["docs/**", "**/*.md"],
+    "changes_python_only": ["tools/**", "scripts/**"],
+    "changes_unreal_inputs": ["tools/data/**", "docs/planning/**"],
+    "python_tests": ["pytest -q"],
+}
+
+
+def test_ue_config_python_only_keys() -> None:
+    raw = {
+        **CHANGES_RAW,
+        "changes": {"docs": ["docs/**"], "python_only": ["a/**"], "unreal_inputs": ["a/b/**"]},
+    }
+    config = ue_config.parse_config(raw)
+    assert config["changes_python_only"] == ["a/**"]
+    assert config["changes_unreal_inputs"] == ["a/b/**"]
+    plain = ue_config.parse_config(CHANGES_RAW)
+    assert "changes_python_only" not in plain and "changes_unreal_inputs" not in plain
+
+
+@pytest.mark.parametrize("key", ["python_only", "unreal_inputs"])
+@pytest.mark.parametrize("value", [[], [""], "a/**"])
+def test_ue_config_rejects_invalid_python_only(key: str, value: Any) -> None:
+    raw = {**CHANGES_RAW, "changes": {"docs": ["docs/**"], key: value}}
+    with pytest.raises(ue_config.ConfigError, match=key):
+        ue_config.parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({"tools/a.py": "1"}, "docs_only=false unreal_skip=true", id="python"),
+        pytest.param(
+            {"tools/a.py": "1", "README.md": "y"}, "docs_only=false unreal_skip=true", id="mixed-docs"
+        ),
+        pytest.param({"README.md": "y"}, "docs_only=true unreal_skip=true", id="docs"),
+        pytest.param({"tools/data/p.json": "1"}, "docs_only=false unreal_skip=false", id="input"),
+        pytest.param({"tools/Data/p.json": "1"}, "docs_only=false unreal_skip=false", id="input-case"),
+        pytest.param(
+            {"docs/planning/f.md": "1"}, "docs_only=false unreal_skip=false", id="input-docs"
+        ),
+        pytest.param(
+            {"tools/a.py": "1", "Source/B.cpp": "b"},
+            "docs_only=false unreal_skip=false",
+            id="with-code",
+        ),
+        pytest.param(
+            {".github/config/ue.toml": "x"}, "docs_only=false unreal_skip=false", id="config"
+        ),
+    ],
+)
+def test_ue_changes_python_only(tmp_path: Path, change: dict[str, str], expected: str) -> None:
+    assert _classify(tmp_path, change, PYTHON_CONFIG).split() == expected.split()
+
+
+@pytest.mark.parametrize("drop", ["changes_python_only", "python_tests"])
+def test_ue_changes_python_only_needs_list_and_tests(tmp_path: Path, drop: str) -> None:
+    config = {key: value for key, value in PYTHON_CONFIG.items() if key != drop}
+    result = _classify(tmp_path, {"tools/a.py": "1"}, config).split()
+    assert result == ["docs_only=false", "unreal_skip=false"]
+
+
+@pytest.mark.parametrize(
+    ("config", "files", "mode"),
+    [
+        pytest.param(PYTHON_CONFIG, {"tools/a.py": "1"}, "none", id="python"),
+        pytest.param(PYTHON_CONFIG, {".github/workflows/pr.yml": "1"}, "none", id="workflow"),
+        pytest.param(PYTHON_CONFIG, {"tools/a.py": "1", "README.md": "y"}, "none", id="python-docs"),
+        pytest.param(PYTHON_CONFIG, {"tools/data/p.json": "1"}, "dev", id="input"),
+        pytest.param(PYTHON_CONFIG, {"docs/planning/f.md": "1"}, "dev", id="input-docs"),
+        pytest.param(PYTHON_CONFIG, {"tools/a.py": "1", CODE: "2"}, "dev", id="with-code"),
+        pytest.param(
+            {
+                "changes_docs": ["docs/**", "**/*.md"],
+                "screens": {"baseline": "docs/ui/screens", "titles": "docs/ui/titles.json"},
+            },
+            {"docs/ui/screens/01.png": "p"},
+            "dev",
+            id="baseline-screen",
+        ),
+        pytest.param(
+            {"changes_docs": ["docs/**"]},
+            {"README.md": "y", ".github/workflows/pr.yml": "1"},
+            "dev",
+            id="docs-list-wins",
+        ),
+        pytest.param(
+            {"changes_docs": ["docs/**", "**/*.md"]},
+            {"README.md": "y", ".github/workflows/pr.yml": "1"},
+            "none",
+            id="md-and-workflow",
+        ),
+        pytest.param({"changes_docs": ["docs/**"]}, {"tools/a.py": "1"}, "dev", id="no-python-key"),
+        pytest.param({}, {"README.md": "y"}, "none", id="no-changes-section"),
+        pytest.param({}, {"tools/a.py": "1"}, "dev", id="no-changes-code"),
+    ],
+)
+def test_ue_release_plan_uses_changes_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: dict[str, Any],
+    files: dict[str, str],
+    mode: str,
+) -> None:
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _commit(tmp_path, {CODE: CODE_TEXT}, "v0.1.0")
+    _commit(tmp_path, files)
+    monkeypatch.setenv("CONFIG_JSON", json.dumps(config))
+    assert _plan_mode(tmp_path, monkeypatch, capsys) == mode
+
+
+def test_ue_release_plan_summary_shows_compared_tag_and_first_code_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "app"
+    _tagged_repo(repo, {CODE: CODE_TEXT})
+    _commit(repo, {"README.md": "y", "Game/Source/B.cpp": "b"})
+    monkeypatch.delenv("CONFIG_JSON", raising=False)
+    summary = tmp_path / "summary.md"
+    _plan(repo, monkeypatch, capsys, "--summary", str(summary))
+    lines = summary.read_text(encoding="utf-8").splitlines()
+    assert "- 비교 기준: `v0.1.0`" in lines
+    assert "- 문서 밖 첫 변경: `Game/Source/B.cpp`" in lines
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(
+            {"REF": "refs/tags/v0.2.0", "LABEL": "0.2.0", "IS_RELEASE": "true"}, id="tag-push"
+        ),
+        pytest.param({"REF": "refs/heads/feature"}, id="other-branch"),
+        pytest.param({"IS_RELEASE": "true"}, id="tagged-default-branch"),
+    ],
+)
+def test_ue_release_plan_compares_only_for_dev_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    overrides: dict[str, str],
+) -> None:
+    repo = tmp_path / "app"
+    _tagged_repo(repo, {CODE: CODE_TEXT})
+    _commit(repo, {"Game/Source/B.cpp": "b"})
+    summary = tmp_path / "summary.md"
+    _plan(repo, monkeypatch, capsys, "--summary", str(summary), **overrides)
+    text = summary.read_text(encoding="utf-8")
+    assert "비교 기준" not in text and "문서 밖 첫 변경" not in text
+
+
+def test_ue_ci_skips_unreal_for_python_only_and_release_passes_config() -> None:
+    plan = _job("plan")
+    assert "UNREAL_SKIP: ${{ steps.changes.outputs.unreal_skip }}" in plan
+    release = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
+    step = release.split("id: plan\n", 1)[1].split("- name:", 1)[0]
+    assert "CONFIG_JSON: ${{ steps.cfg.outputs.config }}" in step

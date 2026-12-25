@@ -137,7 +137,7 @@ jobs:
         id: cfg
         run: python3 .ue-workflows/scripts/ue_config.py --repo app --github-output "$GITHUB_OUTPUT"
 
-      - name: 변경 분류 (문서만 변경 판정)
+      - name: 변경 분류 (문서·파이썬만 변경 판정)
         id: changes
         env:
           CONFIG_JSON: ${{ steps.cfg.outputs.config }}
@@ -158,6 +158,7 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           RUN_WIN_IN: ${{ inputs.run_windows_test }}
           DOCS_ONLY: ${{ steps.changes.outputs.docs_only }}
+          UNREAL_SKIP: ${{ steps.changes.outputs.unreal_skip }}
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -179,10 +180,11 @@ jobs:
           run_win64 = ("Win64" in ci_targets) or (os.environ["RUN_WIN_IN"] == "true")
 
           docs_only = os.environ["DOCS_ONLY"] == "true"
-          if docs_only:
+          unreal_skip = docs_only or os.environ["UNREAL_SKIP"] == "true"
+          if unreal_skip:
               run_linux = run_win64 = False
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-                  fh.write("문서만 변경, 검사 생략\n")
+                  fh.write("문서만 변경, 검사 생략\n" if docs_only else "문서·파이썬만 변경, 언리얼 검사 생략\n")
           run_python = bool(cfg.get("python_tests")) and not docs_only
 
           print(f"engine_version={assoc}")

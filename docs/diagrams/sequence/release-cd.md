@@ -13,11 +13,14 @@ sequenceDiagram
   participant MinIO as NAS MinIO
   participant Notes as ue_release_notes
   participant GH as GitHub Release
+  participant Screens as screens-cache
+  participant Key as 캐시 키
+  participant Editor as 에디터 촬영
 
   Trigger->>Plan: 판·모드·이전 태그 결정
   alt dry_run=true
     Plan-->>Trigger: 다음 판 요약 출력
-  else 문서·워크플로만 변경
+  else 문서·워크플로·파이썬 도구만 변경
     Plan-->>Trigger: 개발판 생략
   else 개발판 또는 정식판
     Build->>Proof: 통과 키 조회
@@ -40,7 +43,17 @@ sequenceDiagram
       GH->>GH: 초과 Release·태그 삭제
     end
     opt [screens] 설정 (기본 브랜치)
-      GH->>Build: 발행 뒤 화면 촬영 셰이더 캐시 갱신
+      GH-)Screens: publish 가 screens-cache.yml 실행 요청
+      Note over Trigger,GH: 릴리스 종료
+      Screens->>Key: 셰이더 입력 해시 비교
+      alt 같고 7일 이내
+        Key-->>Screens: 최신, 갱신 생략
+      else 다르거나 오래됨
+        Key-->>Screens: 갱신 필요
+        Screens->>Editor: 빌드·촬영
+        Editor-->>Screens: 새 캐시
+        Screens->>Key: 캐시 교체 뒤 키 저장
+      end
     end
   end
 ```

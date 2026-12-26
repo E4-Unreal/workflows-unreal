@@ -176,6 +176,28 @@ def _parse_release_sha256_map(body: str) -> dict[str, str]:
     return mapping
 
 
+def _classify_artifact(
+    dst_name: str,
+    all_stems: set[str],
+    project_name: str = "",
+) -> str:
+    """아티팩트 파일명을 client/server + OS 로 분류."""
+    for os_name in ("Win64", "Linux"):
+        marker = f"-{os_name}-"
+        if marker not in dst_name:
+            continue
+        stem = dst_name.split(marker, 1)[0]
+        if project_name:
+            if stem == f"{project_name}Server":
+                return f"server_{os_name.lower()}"
+            if stem == project_name:
+                return f"client_{os_name.lower()}"
+        if stem.endswith("Server") and stem.removesuffix("Server") in all_stems:
+            return f"server_{os_name.lower()}"
+        return f"client_{os_name.lower()}"
+    return ""
+
+
 def cmd_promote(
     args: argparse.Namespace,
     s3: Any | None = None,
@@ -185,6 +207,7 @@ def cmd_promote(
     dev_label: str = args.dev_label
     release_tag: str = args.release_tag
     expected_sha: str = args.expected_sha
+    project_name: str = str(getattr(args, "project_name", "") or "").strip()
 
     rel_json = gh_runner(
         ["release", "view", dev_label, "-R", args.repo, "--json", "tagName,targetCommitish,body"]
@@ -212,11 +235,26 @@ def cmd_promote(
     if not src_objs:
         raise ValueError(f"개발판 아티팩트 조회 실패: s3://{args.bucket}/{src_prefix} 객체 없음")
 
+    all_stems: set[str] = set()
+    for obj in src_objs:
+        src_name = Path(str(obj["Key"])).name
+        if not src_name:
+            continue
+        dst_name = src_name.replace(dev_label, release_tag)
+        for os_name in ("Win64", "Linux"):
+            marker = f"-{os_name}-"
+            if marker in dst_name:
+                all_stems.add(dst_name.split(marker, 1)[0])
+
     promoted: list[dict[str, Any]] = []
     win_file = ""
     win_sha = ""
     linux_file = ""
     linux_sha = ""
+    win_server_file = ""
+    win_server_sha = ""
+    linux_server_file = ""
+    linux_server_sha = ""
 
     for obj in src_objs:
         src_key = str(obj["Key"])
@@ -249,9 +287,14 @@ def cmd_promote(
                 "sha256": digest,
             }
         )
-        if "-Win64-" in dst_name:
+        kind = _classify_artifact(dst_name, all_stems, project_name)
+        if kind == "server_win64":
+            win_server_file, win_server_sha = dst_name, digest
+        elif kind == "server_linux":
+            linux_server_file, linux_server_sha = dst_name, digest
+        elif kind == "client_win64":
             win_file, win_sha = dst_name, digest
-        elif "-Linux-" in dst_name:
+        elif kind == "client_linux":
             linux_file, linux_sha = dst_name, digest
 
     result = {
@@ -264,12 +307,24 @@ def cmd_promote(
         "linux_file": linux_file,
         "linux_sha": linux_sha,
     }
+    if win_server_file:
+        result["win_server_file"] = win_server_file
+        result["win_server_sha"] = win_server_sha
+    if linux_server_file:
+        result["linux_server_file"] = linux_server_file
+        result["linux_server_sha"] = linux_server_sha
     if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8") as fh:
             fh.write(f"win_file={win_file}\n")
             fh.write(f"win_sha={win_sha}\n")
             fh.write(f"linux_file={linux_file}\n")
             fh.write(f"linux_sha={linux_sha}\n")
+            if win_server_file:
+                fh.write(f"win_server_file={win_server_file}\n")
+                fh.write(f"win_server_sha={win_server_sha}\n")
+            if linux_server_file:
+                fh.write(f"linux_server_file={linux_server_file}\n")
+                fh.write(f"linux_server_sha={linux_server_sha}\n")
     return result
 
 
@@ -401,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--dev-label", required=True, help="승격 원본 개발판 태그")
     p_pr.add_argument("--release-tag", required=True, help="대상 정식판 태그 (vX.Y.Z)")
     p_pr.add_argument("--expected-sha", default="", help="기대 커밋 SHA")
+    p_pr.add_argument("--project-name", default="", help="클라이언트/서버 이름 구분용 프로젝트 이름")
     p_pr.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
     p_pr.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
     p_pr.add_argument("--github-output", type=Path, default=None, help="GITHUB_OUTPUT 파일 경로")

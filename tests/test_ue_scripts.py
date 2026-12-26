@@ -64,7 +64,8 @@ class _FakeS3:
             {"filename": filename, "bucket": bucket, "key": key, "extra": ExtraArgs}
         )
         size = Path(filename).stat().st_size
-        self.objects.append({"Key": key, "Size": size})
+        meta = dict((ExtraArgs or {}).get("Metadata", {}))
+        self.objects.append({"Key": key, "Size": size, "Metadata": meta})
 
     def head_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
         for obj in self.objects:
@@ -164,11 +165,37 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
             {"uproject": "A.uproject", "release": {"configuration": "Debug"}},
             "configuration",
         ),
+        ({"uproject": "A.uproject", "server": "Linux"}, r"\[server\]"),
+        ({"uproject": "A.uproject", "server": {"unknown": 1}}, "허용되지 않은 키"),
+        ({"uproject": "A.uproject", "server": {"targets": []}}, "server.targets"),
+        ({"uproject": "A.uproject", "server": {"targets": ["Mac"]}}, "허용되지 않은 타겟"),
     ],
 )
 def test_ue_config_rejects_invalid(raw: dict[str, Any], match: str) -> None:
     with pytest.raises(ue_config.ConfigError, match=match):
         ue_config.parse_config(raw)
+
+
+def test_ue_config_server_section(tmp_path: Path) -> None:
+    cfg_default = ue_config.parse_config({"uproject": "Game/MyGame.uproject"})
+    assert "server" not in cfg_default
+
+    cfg_empty_tbl = ue_config.parse_config({"uproject": "Game/MyGame.uproject", "server": {}})
+    assert cfg_empty_tbl["server"] == {"targets": ["Linux"]}
+
+    cfg_both = ue_config.parse_config(
+        {"uproject": "Game/MyGame.uproject", "server": {"targets": ["Linux", "Win64", "Linux"]}}
+    )
+    assert cfg_both["server"] == {"targets": ["Linux", "Win64"]}
+
+    cfg_file = tmp_path / ".github" / "config" / "ue.toml"
+    cfg_file.parent.mkdir(parents=True)
+    cfg_file.write_text(
+        'uproject = "Game/MyGame.uproject"\n\n[server]\ntargets = ["Linux"]\n',
+        encoding="utf-8",
+    )
+    loaded = ue_config.load_config(tmp_path, check_uproject=False)
+    assert loaded["server"] == {"targets": ["Linux"]}
 
 
 def test_ue_release_plan_modes() -> None:
@@ -1118,6 +1145,75 @@ def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
     )
     assert pr["win_file"] == "Sandbox-Win64-Shipping-v0.2.0.zip"
     assert pr["win_sha"] == up["sha256"]
+    assert "win_server_file" not in pr
+    assert "linux_server_file" not in pr
+
+    srv_archive = tmp_path / "SandboxServer-Linux-Shipping-0.2.0.dev4-g1234567.tar.gz"
+    srv_archive.write_bytes(b"ue-server-data")
+    srv_up = ue_artifacts.cmd_upload(
+        Namespace(
+            file=srv_archive,
+            repo_name="repo",
+            label="0.2.0.dev4-g1234567",
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=None,
+        ),
+        s3=s3,
+    )
+    lin_archive = tmp_path / "Sandbox-Linux-Shipping-0.2.0.dev4-g1234567.tar.gz"
+    lin_archive.write_bytes(b"ue-linux-client-data")
+    lin_up = ue_artifacts.cmd_upload(
+        Namespace(
+            file=lin_archive,
+            repo_name="repo",
+            label="0.2.0.dev4-g1234567",
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=None,
+        ),
+        s3=s3,
+    )
+    win_srv_archive = tmp_path / "SandboxServer-Win64-Shipping-0.2.0.dev4-g1234567.zip"
+    win_srv_archive.write_bytes(b"ue-win-server-data")
+    win_srv_up = ue_artifacts.cmd_upload(
+        Namespace(
+            file=win_srv_archive,
+            repo_name="repo",
+            label="0.2.0.dev4-g1234567",
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=None,
+        ),
+        s3=s3,
+    )
+    srv_out = tmp_path / "gh_srv_out.txt"
+    pr_srv = ue_artifacts.cmd_promote(
+        Namespace(
+            repo="org/repo",
+            repo_name="repo",
+            dev_label="0.2.0.dev4-g1234567",
+            release_tag="v0.2.0",
+            expected_sha="1234567" + "0" * 33,
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=srv_out,
+        ),
+        s3=s3,
+        gh_runner=fake_gh,
+    )
+    assert pr_srv["win_file"] == "Sandbox-Win64-Shipping-v0.2.0.zip"
+    assert pr_srv["linux_file"] == "Sandbox-Linux-Shipping-v0.2.0.tar.gz"
+    assert pr_srv["linux_sha"] == lin_up["sha256"]
+    assert pr_srv["linux_server_file"] == "SandboxServer-Linux-Shipping-v0.2.0.tar.gz"
+    assert pr_srv["linux_server_sha"] == srv_up["sha256"]
+    assert pr_srv["win_server_file"] == "SandboxServer-Win64-Shipping-v0.2.0.zip"
+    assert pr_srv["win_server_sha"] == win_srv_up["sha256"]
+    out_lines = srv_out.read_text(encoding="utf-8").splitlines()
+    assert f"linux_server_file={pr_srv['linux_server_file']}" in out_lines
+    assert f"linux_server_sha={srv_up['sha256']}" in out_lines
+    assert f"win_server_file={pr_srv['win_server_file']}" in out_lines
+    assert f"win_server_sha={win_srv_up['sha256']}" in out_lines
 
     s3.objects.append({"Key": "repo/0.2.0.dev1-g0000001/old.zip", "Size": 50})
     dry = ue_artifacts.cmd_prune(
@@ -2026,6 +2122,123 @@ def test_ue_ci_merge_waits_for_python_tests() -> None:
     for status in ("success", "skipped"):
         assert f"needs.test-python.result == '{status}'" in token
     assert "PY_RES: ${{ needs.test-python.result }}" in gate
+
+
+def test_ue_ci_merge_waits_for_server_builds() -> None:
+    merge = _job("merge")
+    condition = merge.split("    if: >-", 1)[1].split("    runs-on:", 1)[0]
+    token = merge.split("id: app-token", 1)[1].split("uses:", 1)[0]
+    gate = merge.split("id: gate", 1)[1].split("- name:", 1)[0]
+    for job, var in (("build-linux-server", "LIN_SRV_RES"), ("build-win64-server", "WIN_SRV_RES")):
+        assert re.search(rf"needs: \[[^\]]*\b{job}\b", merge)
+        assert f"{var}: ${{{{ needs.{job}.result }}}}" in gate
+        for result in ("failure", "cancelled"):
+            assert f"needs.{job}.result == '{result}'" in condition
+            assert f'"${var}" = "{result}"' in gate
+        for status in ("success", "skipped"):
+            assert f"needs.{job}.result == '{status}'" in token
+
+
+def test_ue_artifacts_promote_handles_project_ending_with_server(tmp_path: Path) -> None:
+    s3 = _FakeS3()
+    for name, body in (
+        ("MyServer-Win64-Shipping-0.2.0.dev1-g1234567.zip", b"client"),
+        ("MyServerServer-Win64-Shipping-0.2.0.dev1-g1234567.zip", b"server"),
+    ):
+        path = tmp_path / name
+        path.write_bytes(body)
+        ue_artifacts.cmd_upload(
+            Namespace(
+                file=path,
+                repo_name="repo",
+                label="0.2.0.dev1-g1234567",
+                endpoint="https://example.invalid",
+                bucket="unreal",
+                github_output=None,
+            ),
+            s3=s3,
+        )
+
+    def fake_gh(args: list[str]) -> str:
+        return json.dumps(
+            {
+                "tagName": "0.2.0.dev1-g1234567",
+                "targetCommitish": "1234567" + "0" * 33,
+                "body": "",
+            }
+        )
+
+    res = ue_artifacts.cmd_promote(
+        Namespace(
+            repo="org/repo",
+            repo_name="repo",
+            dev_label="0.2.0.dev1-g1234567",
+            release_tag="v0.2.0",
+            expected_sha="1234567" + "0" * 33,
+            project_name="MyServer",
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=None,
+        ),
+        s3=s3,
+        gh_runner=fake_gh,
+    )
+    assert res["win_file"] == "MyServer-Win64-Shipping-v0.2.0.zip"
+    assert res["win_server_file"] == "MyServerServer-Win64-Shipping-v0.2.0.zip"
+
+    # --project-name 없이 Server 로 끝나는 클라이언트 단일 파일도 오분류 금지
+    s3_single = _FakeS3()
+    single = tmp_path / "MyServer-Win64-Shipping-0.2.0.dev2-g1234567.zip"
+    single.write_bytes(b"client-only")
+    ue_artifacts.cmd_upload(
+        Namespace(
+            file=single,
+            repo_name="repo",
+            label="0.2.0.dev2-g1234567",
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=None,
+        ),
+        s3=s3_single,
+    )
+    res_single = ue_artifacts.cmd_promote(
+        Namespace(
+            repo="org/repo",
+            repo_name="repo",
+            dev_label="0.2.0.dev2-g1234567",
+            release_tag="v0.2.0",
+            expected_sha="1234567" + "0" * 33,
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            github_output=None,
+        ),
+        s3=s3_single,
+        gh_runner=fake_gh,
+    )
+    assert res_single["win_file"] == "MyServer-Win64-Shipping-v0.2.0.zip"
+    assert "win_server_file" not in res_single
+
+
+def test_ue_release_prebuild_cache_isolated_between_client_and_server() -> None:
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
+
+    def release_job(name: str) -> str:
+        body = text.split(f"\n  {name}:\n", 1)[1]
+        return re.split(r"\n  [a-z0-9-]+:\n", body)[0]
+
+    lin_client = release_job("build-test-package-linux")
+    win_client = release_job("build-test-package-win64")
+    lin_server = release_job("build-package-linux-server")
+    win_server = release_job("build-package-win64-server")
+
+    assert 'UE_PREBUILD_CACHE_DIR="/ue-ddc/prebuild/${REPO_NAME}"' in lin_client
+    assert 'UE_PREBUILD_CACHE_DIR="${RUNNER_TEMP}/ue-prebuild-cache"' in lin_client
+    assert "-server" not in lin_client.split("UE_PREBUILD_CACHE_DIR", 1)[1].splitlines()[0]
+    assert 'Join-Path $env:WINDOWS_CACHE_ROOT "prebuild\\$env:REPO_NAME"' in win_client
+
+    assert 'UE_PREBUILD_CACHE_DIR="/ue-ddc/prebuild/${REPO_NAME}-server"' in lin_server
+    assert 'UE_PREBUILD_CACHE_DIR="${RUNNER_TEMP}/ue-prebuild-cache-server"' in lin_server
+    assert 'Join-Path $env:WINDOWS_CACHE_ROOT "prebuild\\$env:REPO_NAME-server"' in win_server
 
 
 def test_ue_ci_python_job_has_no_secrets() -> None:

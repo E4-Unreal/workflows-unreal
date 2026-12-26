@@ -2601,3 +2601,25 @@ def test_ue_ci_skips_unreal_for_python_only_and_release_passes_config() -> None:
     release = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
     step = release.split("id: plan\n", 1)[1].split("- name:", 1)[0]
     assert "CONFIG_JSON: ${{ steps.cfg.outputs.config }}" in step
+
+
+def test_ue_ci_asset_registry_cache_is_read_only() -> None:
+    """PR 검사는 에셋 목록 캐시를 컨테이너 실행 전에 읽기만."""
+    job = _job("test-win64")
+    assert job.index("에셋 목록 캐시 읽기 복사") < job.index("& docker @dockerArgs")
+    assert '$cfg.cache_enabled -and $env:CLEAN_CACHE -ne "true"' in job
+    assert "robocopy $assetCache $assetDir " in job
+    assert "robocopy $assetDir " not in job and "$assetNew" not in job
+
+
+def test_ue_release_asset_registry_cache_saved_after_package_on_default_branch() -> None:
+    """릴리스는 패키징 뒤 기본 브랜치에서만 .new 로 교체."""
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
+    package = text.index("& docker @pkgArgs")
+    assert text.index("robocopy $assetCache $assetDir ") < package
+    save = text.index("robocopy $assetDir $assetNew ")
+    assert package < save
+    guard = text[package:save].rsplit("if (", 1)[-1]
+    assert "$cfg.cache_enabled" in guard
+    assert '$env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH"' in guard
+    assert "Move-Item -Path $assetNew -Destination $assetCache" in text[save:]

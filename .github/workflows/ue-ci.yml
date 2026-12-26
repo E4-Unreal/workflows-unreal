@@ -534,6 +534,17 @@ jobs:
             }
           }
 
+          # 에셋 목록 캐시: 엔진이 파일별 수정 시각으로 검증, PR 은 읽기 전용
+          $assetCache = Join-Path $cacheRoot "assetreg\$env:REPO_NAME\$env:ENGINE_VER\win64"
+          $assetDir = Join-Path $projRoot "Intermediate\CachedAssetRegistry"
+          if ($cfg.cache_enabled -and $env:CLEAN_CACHE -ne "true" -and (Test-Path $assetCache)) {
+            Write-Host "에셋 목록 캐시 읽기 복사: $assetCache"
+            New-Item -ItemType Directory -Force -Path $assetDir | Out-Null
+            robocopy $assetCache $assetDir /E /R:1 /W:1 /NP /NFL /NDL | Out-Null
+            if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+            $global:LASTEXITCODE = 0
+          }
+
           $ddcMount = @()
           $ddcEnv = @("-e", "UE-LocalDataCachePath=C:\workspace\.ue-local-ddc")
           $sharedDdc = Join-Path $cacheRoot "ddc"

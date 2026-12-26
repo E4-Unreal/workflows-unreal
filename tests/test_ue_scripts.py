@@ -111,6 +111,8 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
     assert cfg["ci_run_tests"] is True
     assert cfg["release_targets"] == ["Win64", "Linux"]
     assert cfg["release_run_tests"] is True
+    assert cfg["release_pre_build_linux"] == ""
+    assert cfg["release_pre_build_windows"] == ""
     assert cfg["keep_dev"] == 5
     assert cfg["cache_enabled"] is True
     assert cfg["cache_ddc"] is True
@@ -139,6 +141,27 @@ def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
         ({"uproject": "A.uproject", "cache": {"ubt": ["Mac"]}}, "cache.ubt"),
         ({"uproject": "A.uproject", "cache": {"ubt": "Linux"}}, "cache.ubt"),
         ({"uproject": "A.uproject", "release": {"run_tests": 1}}, "release.run_tests"),
+        ({"uproject": "A.uproject", "release": {"pre_build_linux": ""}}, "release.pre_build_linux"),
+        (
+            {"uproject": "A.uproject", "release": {"pre_build_linux": "   "}},
+            "release.pre_build_linux",
+        ),
+        (
+            {"uproject": "A.uproject", "release": {"pre_build_linux": 123}},
+            "release.pre_build_linux",
+        ),
+        (
+            {"uproject": "A.uproject", "release": {"pre_build_windows": ""}},
+            "release.pre_build_windows",
+        ),
+        (
+            {"uproject": "A.uproject", "release": {"pre_build_windows": "   "}},
+            "release.pre_build_windows",
+        ),
+        (
+            {"uproject": "A.uproject", "release": {"pre_build_windows": ["cmd"]}},
+            "release.pre_build_windows",
+        ),
         ({"uproject": "A.uproject", "release": {"keep_dev": 0}}, "양의 정수"),
         (
             {"uproject": "A.uproject", "release": {"configuration": "Debug"}},
@@ -1336,6 +1359,7 @@ def test_ue_config_without_screens_keeps_output(
         '{"uproject":"Game/MyGame.uproject","project_name":"MyGame","test_filter":"MyGame.",'
         '"lfs":true,"ci_targets":["Linux"],"ci_run_tests":true,"skip_markers":[],'
         '"release_targets":["Win64","Linux"],"release_run_tests":true,'
+        '"release_pre_build_linux":"","release_pre_build_windows":"",'
         '"configuration":"Shipping","keep_dev":5,"artifacts_bucket":"unreal",'
         '"linux_variant":"dev-slim","windows_variant":"dev-minimal","cache_enabled":true,'
         '"cache_ddc":true,"cache_ubt_linux":true,"cache_ubt_win64":true,"cache_ubt":true,'
@@ -2610,6 +2634,27 @@ def test_ue_ci_asset_registry_cache_is_read_only() -> None:
     assert '$cfg.cache_enabled -and $env:CLEAN_CACHE -ne "true"' in job
     assert "robocopy $assetCache $assetDir " in job
     assert "robocopy $assetDir " not in job and "$assetNew" not in job
+
+
+def test_ue_config_release_pre_build_hooks() -> None:
+    default_cfg = ue_config.parse_config({"uproject": "A.uproject"})
+    assert default_cfg["release_pre_build_linux"] == ""
+    assert default_cfg["release_pre_build_windows"] == ""
+
+    custom_cfg = ue_config.parse_config(
+        {
+            "uproject": "A.uproject",
+            "release": {
+                "pre_build_linux": "  python3 tools/bundle.py --platform Linux  ",
+                "pre_build_windows": "uv run --script tools/bundle.py --platform Win64",
+            },
+        }
+    )
+    assert custom_cfg["release_pre_build_linux"] == "python3 tools/bundle.py --platform Linux"
+    assert (
+        custom_cfg["release_pre_build_windows"]
+        == "uv run --script tools/bundle.py --platform Win64"
+    )
 
 
 def test_ue_release_asset_registry_cache_saved_after_package_on_default_branch() -> None:

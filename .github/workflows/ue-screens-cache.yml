@@ -100,6 +100,10 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
+      - name: uv 준비
+        shell: pwsh
+        run: ./.ue-workflows/scripts/ue_setup_uv.ps1
+
       - name: git-lfs 준비
         if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
         shell: pwsh

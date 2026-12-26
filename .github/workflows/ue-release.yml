@@ -184,6 +184,15 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader || true
           git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
 
+      - name: uv 준비 (사전 빌드용)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Linux 호스트 사전 빌드 (release.pre_build_linux)
         if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
         working-directory: app
@@ -481,6 +490,10 @@ jobs:
           ref: ${{ inputs.workflows_ref }}
           path: .ue-workflows
           persist-credentials: false
+
+      - name: uv 준비
+        shell: pwsh
+        run: ./.ue-workflows/scripts/ue_setup_uv.ps1
 
       - name: git-lfs 준비
         if: ${{ fromJSON(needs.plan.outputs.config).lfs }}

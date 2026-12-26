@@ -184,6 +184,25 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader || true
           git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
 
+      - name: Linux 호스트 사전 빌드 (release.pre_build_linux)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
+        working-directory: app
+        env:
+          PRE_BUILD_CMD: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -d /ue-ddc ]; then
+            UE_PREBUILD_CACHE_DIR="/ue-ddc/prebuild/${REPO_NAME}"
+          else
+            UE_PREBUILD_CACHE_DIR="${RUNNER_TEMP}/ue-prebuild-cache"
+          fi
+          export UE_PREBUILD_CACHE_DIR
+          mkdir -p "$UE_PREBUILD_CACHE_DIR"
+          bash -euo pipefail -c "$PRE_BUILD_CMD"
+
       - name: Linux UE 이미지 준비 (로컬 캐시 우선)
         env:
           REGISTRY: ${{ inputs.registry }}
@@ -497,6 +516,23 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader 2>$null
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
+
+      - name: Win64 호스트 사전 빌드 (release.pre_build_windows)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_windows != '' }}
+        working-directory: app
+        shell: pwsh
+        env:
+          PRE_BUILD_CMD: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_windows }}
+          WINDOWS_CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:UE_PREBUILD_CACHE_DIR = Join-Path $env:WINDOWS_CACHE_ROOT "prebuild\$env:REPO_NAME"
+          New-Item -ItemType Directory -Force -Path $env:UE_PREBUILD_CACHE_DIR | Out-Null
+          pwsh -NoProfile -Command $env:PRE_BUILD_CMD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
         shell: pwsh

@@ -48,6 +48,9 @@ configuration = "Shipping"
 keep_dev = 5
 artifacts_bucket = "unreal"
 run_tests = true
+# 선택. UE 컨테이너 진입 전 러너 호스트(app 폴더)에서 실행할 사전 빌드 명령 (명시 시 빈 문자열 불가)
+# pre_build_linux = "python3 tools/bundle_step2glb.py --platform Linux --self-test"
+# pre_build_windows = "python tools/bundle_step2glb.py --platform Win64 --self-test"
 
 [engine]
 linux_variant = "dev-slim"
@@ -177,6 +180,7 @@ python3 scripts/ue_init_repo.py \
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
 - **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
 - **에셋 목록 캐시(Win64)**: 에디터 시작 때의 에셋 전체 훑기를 줄이려고 `Intermediate/CachedAssetRegistry` 를 `<windows_cache_root>\assetreg\<저장소>\<엔진 버전>\win64` 에 보관합니다. `[cache] enabled` 를 따르며 PR 은 읽기만, 기본 브랜치 릴리스가 패키징 성공 뒤 교체합니다. 엔진이 파일별 수정 시각으로 검증해 달라진 파일은 다시 읽고, `clean_cache = true` 면 읽지 않습니다.
+- **호스트 사전 빌드 훅**: `[release]` 의 `pre_build_linux`·`pre_build_windows` 를 지정하면 서브모듈 갱신·자격증명 제거 뒤, UE 컨테이너 실행 전(`Linux` 는 `chown` 전)에 러너 호스트의 `app` 폴더에서 실행합니다. 환경 변수 `UE_PREBUILD_CACHE_DIR`(Linux: `/ue-ddc` 가 있으면 `/ue-ddc/prebuild/<저장소>`, 없으면 `${RUNNER_TEMP}/ue-prebuild-cache`; Win64: `<windows_cache_root>\prebuild\<저장소>`), `REPO_NAME`, `CLEAN_CACHE`, `RELEASE_TAG` 를 전달합니다. 생략하면 빈 문자열(건너뜀)이며, TOML 에 직접 적을 때는 비어 있지 않은 문자열이어야 합니다.
 - **UBT 캐시 OS 별 설정**: `[cache] ubt` 는 `true`(모두)·`false`(모두 끔) 외에 타겟 배열을 받습니다. 캐시 복사가 컴파일 단축보다 오래 걸리는 OS 만 끌 때 씁니다(예: Win64 를 빼고 `["Linux"]`).
 - **Win64 PR 검사**: `[ci] targets` 에 `"Win64"` 를 넣으면 PR 에서 Linux 와 나란히 Win64 에디터 빌드·NullRHI 테스트를 돌리고, 둘 다 통과해야 병합합니다. Windows 러너가 한 대라 새 프로젝트 기본값은 `["Linux"]` 입니다.
 - **Win64 테스트 워커 분산**: `scripts/ue_run_tests.py` 가 에디터 N개(컨트롤러 포함)를 내장 TCP 메시징으로 묶어 테스트를 나눠 실행합니다. N 은 러너의 코어·메모리로 계산하며(16코어에서 메모리 16 GiB 면 3, 32 GiB 면 6) `ue.toml` 설정은 없습니다. 계산식과 상수의 근거는 스크립트 머리에 있습니다. 리포트의 참여 워커가 시작한 수보다 적거나 워커가 도중에 끝나거나 모든 프로세스의 로그가 5분 동안 그대로면 실패합니다. 종료 코드는 테스트 실패 1, 실행 실패 3 입니다. 워커별 로그는 `TestResults/logs/`, 요약은 `TestResults/run.json` 과 Step Summary 에 남습니다. Linux 검사는 에디터 1개 그대로입니다. 로컬 실행:

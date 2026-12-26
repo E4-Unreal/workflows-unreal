@@ -1,7 +1,8 @@
-﻿# 러너에서 기준 화면 촬영 컨테이너 실행 (ue-ci.yml·ue-release.yml 공용)
+﻿# 러너에서 기준 화면 촬영 컨테이너 실행 (ue-ci.yml·ue-screens-cache.yml 공용)
 #   환경 변수: IMAGE, CONTAINER_BASE, CONFIG_JSON, REPO_NAME, SCREENS_DIR(작업 폴더)
 #   결과: SCREENS_DIR\out(PNG·로그), SCREENS_DIR\ddc(셰이더 캐시 사본). 종료 코드는 ue_screens_container.ps1 과 같음
-param([switch]$Build, [switch]$FreshIfLarge)
+#   -WaitFor: 이 표시 파일(빌드 완료)이 생기면 app 을 SCREENS_DIR\work 로 복사해 그 사본에서 촬영
+param([switch]$Build, [switch]$FreshIfLarge, [string]$WaitFor)
 $ErrorActionPreference = "Stop"
 $minutes = 40
 $cfg = $env:CONFIG_JSON | ConvertFrom-Json
@@ -26,6 +27,32 @@ $env:UE_SCREENS_ARGS = ($json | ConvertFrom-Json).args
 $env:UE_SCREENS_TARGET = if ($Build) { "$($cfg.project_name)Editor" } else { "" }
 $env:UE_SCREENS_PROJECT = "C:\workspace\" + $cfg.uproject.Replace('/', '\')
 $name = "$env:CONTAINER_BASE-screens"
+
+# 테스트 엔진과 같은 폴더에 쓰지 않게 사본에서 촬영. 셰이더 캐시 준비는 컴파일 중에 끝냄
+if ($WaitFor) {
+  $waiting = [Diagnostics.Stopwatch]::StartNew()
+  while (-not (Test-Path $WaitFor)) {
+    if ($waiting.Elapsed.TotalMinutes -ge 60) { Write-Host "STOP build marker timeout"; exit 1 }
+    Start-Sleep -Seconds 1
+  }
+  $copying = [Diagnostics.Stopwatch]::StartNew()
+  $copy = Join-Path $env:SCREENS_DIR "work"
+  # 테스트가 쓰거나 잠그는 폴더와 빌드 중간 결과는 제외. /XJ: 링크·정션을 따라가지 않음
+  robocopy $work $copy /E /XJ /XD .git TestResults .ue-local-ddc .ue-ci-home Saved Intermediate /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+  if ($LASTEXITCODE -ge 8) { Write-Host "STOP copy failed $LASTEXITCODE"; exit 1 }
+  $projDir = Split-Path -Path $cfg.uproject.Replace('/', '\') -Parent
+  $assets = if ($projDir) { Join-Path $projDir "Intermediate\CachedAssetRegistry" } else { "Intermediate\CachedAssetRegistry" }
+  if (Test-Path (Join-Path $work $assets)) {
+    robocopy (Join-Path $work $assets) (Join-Path $copy $assets) /E /XJ /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+    # 테스트 엔진이 쓰는 중이면 캐시 없이 시작
+    if ($LASTEXITCODE -ge 8) { Remove-Item -Recurse -Force (Join-Path $copy $assets) }
+  }
+  $bytes = (Get-ChildItem $copy -Recurse -File -Force | Measure-Object Length -Sum).Sum
+  $drive = (Get-Item $copy).PSDrive
+  Write-Host ("TIME copy {0}s size={1:N0}MB free={2:N0}GB" -f [int]$copying.Elapsed.TotalSeconds, ($bytes / 1MB), ($drive.Free / 1GB))
+  $work = $copy
+}
+
 $dockerArgs = @(
   "run", "--rm", "--name", $name,
   "-v", "${work}:C:\workspace",

@@ -489,6 +489,7 @@ jobs:
             Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Win64 에디터 빌드 및 NullRHI 자동화 테스트 (PR 캐시 격리)
+        id: test
         shell: pwsh
         env:
           IMAGE: ${{ needs.plan.outputs.windows_image }}
@@ -497,6 +498,7 @@ jobs:
           ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
           REPO_NAME: ${{ github.event.repository.name }}
           CLEAN_CACHE: ${{ inputs.clean_cache }}
+          SCREENS_DIR: ${{ runner.temp }}\ue-screens
         run: |
           $ErrorActionPreference = "Stop"
           $cfg = $env:CONFIG_JSON | ConvertFrom-Json
@@ -562,16 +564,62 @@ jobs:
           } else {
             "Write-Host 'ci.run_tests=false: 자동화 테스트 건너뜀'; exit 0"
           }
+          # 컴파일 성공 표시. 동시에 띄운 화면 촬영이 이 파일을 기다림
+          $built = Join-Path $bcDirHost "built"
+          Remove-Item $built -ErrorAction SilentlyContinue
+          $markCmd = "New-Item -ItemType File -Force -Path 'C:\workspace\.ue-ci-home\built' | Out-Null"
           $copyBcCmd = "`$bcDir = Join-Path `$env:APPDATA 'Unreal Engine\UnrealBuildTool'; New-Item -ItemType Directory -Force -Path `$bcDir | Out-Null; Copy-Item 'C:\workspace\.ue-ci-home\BuildConfiguration.xml' (Join-Path `$bcDir 'BuildConfiguration.xml') -Force"
           $dockerArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-test", "-v", "${work}:C:\workspace") + $ddcMount + $ddcEnv + @(
             "-w", "C:\workspace",
             $env:IMAGE,
             "powershell", "-NoProfile", "-Command",
-            "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $runTestsCmd"
+            "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $markCmd; $runTestsCmd"
           )
-          docker rm -f "$env:CONTAINER_BASE-test" *> $null
-          & docker @dockerArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 화면 촬영은 테스트와 동시에. 이 단계의 출력 핸들을 넘기면 단계가 안 끝날 수 있어 파일로 기록
+          $shots = $null
+          $shotsLog = Join-Path $env:RUNNER_TEMP "ue-screens-run.log"
+          $shotsPid = Join-Path $env:RUNNER_TEMP "ue-screens-run.pid"
+          if ($cfg.screens.map) {
+            Remove-Item $shotsLog -ErrorAction SilentlyContinue
+            $script = Join-Path $env:GITHUB_WORKSPACE ".ue-workflows\scripts\ue_screens_run.ps1"
+            $inner = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { & '$script' -WaitFor '$built' *> '$shotsLog'; exit `$LASTEXITCODE } catch { `$_ | Out-File -Append '$shotsLog'; exit 1 }"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+            $shots = Start-Process (Get-Process -Id $PID).Path -ArgumentList "-NoProfile", "-NonInteractive", "-EncodedCommand", $encoded -WindowStyle Hidden -PassThru
+            $null = $shots.Handle # 없으면 종료 코드를 읽지 못함
+            "$($shots.Id)" | Set-Content $shotsPid
+          }
+
+          try {
+            docker rm -f "$env:CONTAINER_BASE-test" *> $null
+            & docker @dockerArgs
+            $code = $LASTEXITCODE
+            if ($shots) {
+              # 테스트가 실패하면 촬영을 기다리지 않음. 실패 판정 기준은 ue_test_report.py 와 같고 판정은 다음 단계
+              $passed = $code -eq 0
+              if ($passed -and $cfg.ci_run_tests) {
+                $index = Join-Path $resultsDir "index.json"
+                $tests = @(if (Test-Path $index) { (Get-Content $index -Raw -Encoding utf8 | ConvertFrom-Json).tests })
+                $passed = $tests.Count -gt 0 -and @($tests | Where-Object { $_.state -ne 'Success' }).Count -eq 0
+              }
+              if (-not $passed) {
+                Write-Host "빌드·테스트 실패로 화면 촬영 중단"
+              } elseif ($shots.WaitForExit(3600000)) {
+                "screens_code=$($shots.ExitCode)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              }
+            }
+          } finally {
+            if ($shots) {
+              if (-not $shots.HasExited) {
+                taskkill /F /T /PID $shots.Id *> $null
+                docker rm -f "$env:CONTAINER_BASE-screens" *> $null
+              }
+              Remove-Item $shotsPid -ErrorAction SilentlyContinue
+              if (Test-Path $shotsLog) { Get-Content $shotsLog -Encoding utf8 | ForEach-Object { Write-Host $_ } }
+            }
+          }
+          if ($code -ne 0) { exit $code }
+          $global:LASTEXITCODE = 0
 
       - name: Win64 컨테이너 정리 (취소·실패로 남은 것)
         if: ${{ always() }}
@@ -622,24 +670,23 @@ jobs:
           path: app/TestResults/
           if-no-files-found: ignore
 
+      # 촬영은 테스트 단계에서 동시에 실행. 여기서는 그 종료 코드만 판정
       - name: 기준 화면 촬영 (CPU 렌더링)
         id: screens
         if: ${{ fromJSON(needs.plan.outputs.config).screens.map != '' }}
-        timeout-minutes: 60
         shell: pwsh
         env:
-          IMAGE: ${{ needs.plan.outputs.windows_image }}
-          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
-          CONFIG_JSON: ${{ needs.plan.outputs.config }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          SCREENS_DIR: ${{ runner.temp }}\ue-screens
+          SCREENS_CODE: ${{ steps.test.outputs.screens_code }}
         run: |
-          & .ue-workflows/scripts/ue_screens_run.ps1
-          if ($LASTEXITCODE -eq 22) {
+          if (-not $env:SCREENS_CODE) {
+            Write-Host "::error title=ue_screens::촬영이 끝나지 않음 (테스트 단계 로그 확인)"
+            exit 1
+          }
+          if ($env:SCREENS_CODE -eq "22") {
             Write-Host "::warning title=ue_screens::촬영 시간 초과, 남은 화면으로 판정"
             exit 0
           }
-          exit $LASTEXITCODE
+          exit [int]$env:SCREENS_CODE
 
       - name: 기준 화면 비교
         if: ${{ !cancelled() && steps.screens.outcome != 'skipped' }}
@@ -665,14 +712,23 @@ jobs:
           if-no-files-found: ignore
 
       - name: 촬영 컨테이너·캐시 사본 정리
-        if: ${{ always() && steps.screens.outcome != 'skipped' }}
+        if: ${{ always() && fromJSON(needs.plan.outputs.config).screens.map != '' }}
         shell: pwsh
         env:
           CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
           SCREENS_DIR: ${{ runner.temp }}\ue-screens
         run: |
+          # 취소로 남은 백그라운드 촬영
+          $shotsPid = Join-Path $env:RUNNER_TEMP "ue-screens-run.pid"
+          if (Test-Path $shotsPid) {
+            $left = Get-Process -Id (Get-Content $shotsPid) -ErrorAction SilentlyContinue
+            if ($left.ProcessName -eq 'pwsh') { taskkill /F /T /PID $left.Id *> $null }
+            Remove-Item $shotsPid
+          }
           docker rm -f "$env:CONTAINER_BASE-screens" *> $null
-          Remove-Item -Recurse -Force "$env:SCREENS_DIR\ddc" -ErrorAction SilentlyContinue
+          foreach ($dir in "$env:SCREENS_DIR\ddc", "$env:SCREENS_DIR\work") {
+            Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+          }
           # 이미 없으면 정상
           $global:LASTEXITCODE = 0
 

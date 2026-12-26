@@ -10,6 +10,7 @@ sequenceDiagram
   participant Prep as pr-prepare
   participant Plan as plan
   participant Test as test-linux / win64
+  participant Shot as 화면 촬영
   participant Py as test-python
   participant Merge as pr-merge
   participant Proof as 통과 기록
@@ -25,10 +26,17 @@ sequenceDiagram
   end
   Note over Plan,Test: 문서만 변경이면 test job 모두 생략
   PR->>Test: base+head 머지·LFS·서브모듈
-  Test->>Test: 컴파일·NullRHI 테스트
-    Test->>Proof: 통과 키 저장
+  Test->>Test: 컴파일
+  par 테스트
+    Test->>Test: NullRHI 테스트
+  and [screens] 설정 (win64)
+    Test-)Shot: 빌드 완료 표시
+    Shot->>Shot: 작업 폴더 사본에서 촬영
+    Shot-->>Test: 화면·종료 코드
+  end
+  Test->>Proof: 통과 키 저장
   opt [screens] 설정 (win64)
-    Test->>Test: 화면 촬영·기준 화면 비교
+    Test->>Test: 기준 화면 비교
   end
   Test-->>PR: JUnit 리포트·요약
   PR->>Merge: App 토큰 squash 병합

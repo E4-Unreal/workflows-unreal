@@ -2623,3 +2623,205 @@ def test_ue_release_asset_registry_cache_saved_after_package_on_default_branch()
     assert "$cfg.cache_enabled" in guard
     assert '$env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH"' in guard
     assert "Move-Item -Path $assetNew -Destination $assetCache" in text[save:]
+
+
+# test-win64 테스트 단계를 가짜 docker·uv 로 실행 (테스트와 화면 촬영 동시 실행)
+FAKE_DOCKER = r"""
+$a = @($args)
+Add-Content -Path $env:FAKE_LOG -Value (ConvertTo-Json -Compress -InputObject $a) -Encoding utf8
+if ($a[0] -eq 'rm') { exit 0 }
+$name = $a[[array]::IndexOf($a, '--name') + 1]
+$mount = @($a -like '*:C:\workspace')[0] -replace ':C:\\workspace$', ''
+if ($name -like '*-test') {
+  if ($env:FAKE_MODE -eq 'build-fail') { exit 5 }
+  # 촬영이 표시 파일 없이 앞서가지 않는지 보려고 늦게 만듦
+  Start-Sleep -Seconds 3
+  New-Item -ItemType File -Force -Path (Join-Path $mount '.ue-ci-home\built') | Out-Null
+  $state = if ($env:FAKE_MODE -eq 'test-fail') { 'Fail' } else { 'Success' }
+  Set-Content (Join-Path $mount 'TestResults\index.json') "{""tests"":[{""state"":""$state""}]}" -Encoding utf8
+  if ($env:FAKE_MODE -eq 'test-fail') {
+    foreach ($i in 1..150) {
+      if (Select-String -Path $env:FAKE_LOG -Pattern '-screens","-v' -Quiet) { break }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  exit 0
+}
+if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'app\.ue-ci-home\built'))) { exit 99 }
+Write-Host 'FAKE capture'
+if ($env:FAKE_MODE -eq 'test-fail') { Start-Sleep -Seconds 120 }
+exit [int]$env:FAKE_SHOT_CODE
+"""
+FAKE_UV = """
+if ($args -contains 'engine-args') { '{"args":"x"}' }
+exit 0
+"""
+TEST_STEP = "Win64 에디터 빌드 및 NullRHI 자동화 테스트 (PR 캐시 격리)"
+
+
+def _run_block(job: str, step: str) -> str:
+    """ue-ci.yml 한 step 의 run 블록."""
+    body = _job(job).split(f"- name: {step}\n", 1)[1].split("        run: |\n", 1)[1]
+    lines = []
+    for line in body.splitlines():
+        if line and not line.startswith(" " * 10):
+            break
+        lines.append(line[10:])
+    return "\n".join(lines)
+
+
+def _win64_step(
+    tmp_path: Path, *, mode: str = "ok", shot_code: int = 0, **config: Any
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, str]]:
+    workspace, fake, runner_temp = tmp_path / "ws", tmp_path / "fake", tmp_path / "temp"
+    app = workspace / "app"
+    for name in (
+        "Game/Source/A.cpp",
+        "Game/Binaries/Win64/a.dll",
+        "Game/Plugins/P/Binaries/Win64/p.dll",
+        "Game/Plugins/P/Intermediate/p.obj",
+        "Game/Intermediate/Build/a.obj",
+        "Game/Intermediate/CachedAssetRegistry/c.bin",
+        "Game/Saved/log.txt",
+        ".git/HEAD",
+        ".ue-local-ddc/d.bin",
+    ):
+        (app / name).parent.mkdir(parents=True, exist_ok=True)
+        (app / name).write_text("x", encoding="utf-8")
+    shutil.copytree(SCRIPTS_DIR, workspace / ".ue-workflows/scripts")
+    fake.mkdir()
+    runner_temp.mkdir()
+    (fake / "docker.ps1").write_text(FAKE_DOCKER, encoding="utf-8-sig")
+    (fake / "uv.ps1").write_text(FAKE_UV, encoding="utf-8-sig")
+    script = tmp_path / "step.ps1"
+    script.write_text(_run_block("test-win64", TEST_STEP), encoding="utf-8-sig")
+    output = tmp_path / "output.txt"
+    values = {
+        "uproject": "Game/Game.uproject",
+        "project_name": "Game",
+        "configuration": "Development",
+        "windows_cache_root": str(tmp_path / "cache"),
+        "cache_ubt_win64": False,
+        "cache_enabled": False,
+        "cache_ddc": False,
+        "test_filter": "X",
+        "ci_run_tests": True,
+        "screens": {"map": "/Game/M"},
+    }
+    env = {
+        **os.environ,
+        "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_LOG": str(tmp_path / "docker.log"),
+        "FAKE_MODE": mode,
+        "FAKE_SHOT_CODE": str(shot_code),
+        "IMAGE": "image",
+        "CONTAINER_BASE": "ue-1-1",
+        "CONFIG_JSON": json.dumps({**values, **config}),
+        "ENGINE_VER": "5.9",
+        "REPO_NAME": "repo",
+        "CLEAN_CACHE": "false",
+        "GITHUB_WORKSPACE": str(workspace),
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(runner_temp),
+        "SCREENS_DIR": str(runner_temp / "ue-screens"),
+    }
+    # 백그라운드 촬영이 단계의 출력 파이프를 물려받으면 여기서 시간 초과
+    done = subprocess.run(
+        [str(shutil.which("pwsh")), "-NoProfile", "-File", str(script)],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=90,
+    )
+    log = tmp_path / "docker.log"
+    calls = (
+        [json.loads(line) for line in log.read_text(encoding="utf-8-sig").splitlines()]
+        if log.exists()
+        else []
+    )
+    pairs = output.read_text(encoding="utf-8-sig").splitlines() if output.exists() else []
+    return done, calls, dict(pair.split("=", 1) for pair in pairs)
+
+
+def _runs(calls: list[list[str]], suffix: str) -> list[list[str]]:
+    return [call for call in calls if call[0] == "run" and call[3].endswith(suffix)]
+
+
+needs_pwsh = pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("pwsh") is None,
+    reason="Windows PowerShell 7 단계 스크립트",
+)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("shot_code", [0, 22, 23])
+def test_ue_ci_win64_captures_screens_from_copy(tmp_path: Path, shot_code: int) -> None:
+    done, calls, output = _win64_step(tmp_path, shot_code=shot_code)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert output == {"screens_code": str(shot_code)}
+    assert "FAKE capture" in done.stdout
+    (capture,) = _runs(calls, "-screens")
+    copy = tmp_path / "temp/ue-screens/work"
+    assert f"{copy}:C:\\workspace" in capture
+    copied = {path.relative_to(copy).as_posix() for path in copy.rglob("*") if path.is_file()}
+    assert copied == {
+        "Game/Source/A.cpp",
+        "Game/Binaries/Win64/a.dll",
+        "Game/Plugins/P/Binaries/Win64/p.dll",
+        "Game/Intermediate/CachedAssetRegistry/c.bin",
+    }
+    assert not (tmp_path / "temp/ue-screens-run.pid").exists()
+
+
+@needs_pwsh
+def test_ue_ci_win64_captures_screens_without_tests(tmp_path: Path) -> None:
+    done, calls, output = _win64_step(tmp_path, ci_run_tests=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert output == {"screens_code": "0"} and len(_runs(calls, "-screens")) == 1
+
+
+@needs_pwsh
+def test_ue_ci_win64_build_failure_starts_no_capture(tmp_path: Path) -> None:
+    done, calls, output = _win64_step(tmp_path, mode="build-fail")
+    assert done.returncode == 5, done.stdout + done.stderr
+    assert output == {} and _runs(calls, "-screens") == []
+    assert not (tmp_path / "temp/ue-screens-run.pid").exists()
+
+
+@needs_pwsh
+def test_ue_ci_win64_test_failure_stops_capture(tmp_path: Path) -> None:
+    done, calls, output = _win64_step(tmp_path, mode="test-fail")
+    assert done.returncode == 0, done.stdout + done.stderr  # 판정은 다음 report 단계
+    assert output == {}
+    assert ["rm", "-f", "ue-1-1-screens"] in calls[calls.index(_runs(calls, "-screens")[0]) :]
+    assert not (tmp_path / "temp/ue-screens-run.pid").exists()
+
+
+@needs_pwsh
+def test_ue_ci_win64_captures_screens_with_uproject_at_root(tmp_path: Path) -> None:
+    done, _, output = _win64_step(tmp_path, uproject="Game.uproject")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert output == {"screens_code": "0"}, done.stdout
+
+
+@needs_pwsh
+def test_ue_ci_win64_without_screens_config(tmp_path: Path) -> None:
+    done, calls, output = _win64_step(tmp_path, screens={"map": ""})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert output == {} and _runs(calls, "-screens") == []
+    assert not (tmp_path / "temp/ue-screens").exists()
+
+
+def test_ue_ci_win64_marks_build_and_cleans_screens_after_failure() -> None:
+    job = _job("test-win64")
+    mark = "New-Item -ItemType File -Force -Path 'C:\\workspace\\.ue-ci-home\\built'"
+    assert mark in job
+    # 컴파일 실패 검사 뒤에만 표시를 남김
+    assert "-NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $markCmd; $runTestsCmd" in job
+    cleanup = job.split("- name: 촬영 컨테이너·캐시 사본 정리\n", 1)[1]
+    condition = cleanup.splitlines()[0]
+    assert "always()" in condition and "screens.map != ''" in condition
+    assert "steps.screens.outcome" not in condition
+    assert "ue-screens-run.pid" in cleanup and "\\work" in cleanup

@@ -23,12 +23,13 @@ PYTHON = getattr(sys, "_base_executable", sys.executable)
 @pytest.mark.parametrize(
     ("cores", "memory", "expected"),
     [
-        pytest.param(16, 32.0, 6, id="ci-runner"),
-        pytest.param(16, 31.4, 6, id="ci-runner-reported-memory"),
+        pytest.param(16, 16.0, 3, id="ci-runner"),
+        pytest.param(16, 32.0, 6, id="large-memory"),
+        pytest.param(16, 15.4, 3, id="ci-runner-reported-memory"),
         pytest.param(15, 32.0, 6, id="cores-exact"),
         pytest.param(14, 32.0, 5, id="cores-short"),
-        pytest.param(16, 29.0, 6, id="memory-exact"),
-        pytest.param(16, 28.9, 5, id="memory-short"),
+        pytest.param(16, 25.5, 6, id="memory-exact"),
+        pytest.param(16, 25.4, 5, id="memory-short"),
         pytest.param(128, 512.0, ue_run_tests.MAX_WORKERS, id="cap"),
         pytest.param(2, 32.0, 1, id="few-cores"),
         pytest.param(16, 4.0, 1, id="below-reserve"),

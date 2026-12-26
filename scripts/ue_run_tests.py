@@ -25,7 +25,7 @@ from typing import Any
 # 워커 수 계산 상수. 근거는 854개 테스트를 16코어에서 6개로 돌린 실측
 WORKER_CORES = 2.5  # 6개 합계 평균 8.4·최대 13.8코어 (워커당 1.4~2.3)
 WORKER_GIB = 3.5  # 추가 워커 전용 메모리 최대 3.2 GiB (컨트롤러는 4.2 GiB)
-RESERVE_GIB = 8.0  # OS·러너·Docker·zenserver 와 컨트롤러의 추가분
+RESERVE_GIB = 4.5  # CI 실측: OS·러너·Docker 3.3 GiB + 컨트롤러 추가분 1.0 GiB
 MAX_WORKERS = 8  # 워커마다 시작 고정비(35초)가 있어 더 늘려도 실행 시간(6개에서 85초)이 거의 그대로
 
 EXIT_OK = 0

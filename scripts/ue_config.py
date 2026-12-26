@@ -29,7 +29,15 @@ TOP_KEYS = {
 }
 SECTION_KEYS: dict[str, set[str]] = {
     "ci": {"targets", "run_tests", "skip_markers"},
-    "release": {"targets", "configuration", "keep_dev", "artifacts_bucket", "run_tests"},
+    "release": {
+        "targets",
+        "configuration",
+        "keep_dev",
+        "artifacts_bucket",
+        "run_tests",
+        "pre_build_linux",
+        "pre_build_windows",
+    },
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
@@ -214,6 +222,16 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
     skip_markers = _require_str_list(ci.get("skip_markers", []), "ci.skip_markers")
     rel_targets = _require_targets(release.get("targets", ["Win64", "Linux"]), "release.targets")
     release_run_tests = _require_bool(release.get("run_tests", True), "release.run_tests")
+    pre_build_linux = (
+        _require_str(release["pre_build_linux"], "release.pre_build_linux")
+        if "pre_build_linux" in release
+        else ""
+    )
+    pre_build_windows = (
+        _require_str(release["pre_build_windows"], "release.pre_build_windows")
+        if "pre_build_windows" in release
+        else ""
+    )
     configuration = _require_str(release.get("configuration", "Shipping"), "release.configuration")
     if configuration not in ALLOWED_CONFIGS:
         raise ConfigError(
@@ -254,6 +272,8 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "skip_markers": skip_markers,
         "release_targets": rel_targets,
         "release_run_tests": release_run_tests,
+        "release_pre_build_linux": pre_build_linux,
+        "release_pre_build_windows": pre_build_windows,
         "configuration": configuration,
         "keep_dev": keep_dev,
         "artifacts_bucket": artifacts_bucket,

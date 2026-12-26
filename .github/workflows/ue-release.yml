@@ -732,6 +732,8 @@ jobs:
               }
               throw
             }
+          } elseif ($cfg.cache_enabled -and $env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH") {
+            Write-Host "에셋 목록 캐시 폴더 없음: 저장 건너뜀 ($assetDir)"
           }
 
           $archiveStem = "$($cfg.project_name)-Win64-$buildCfg-$($env:LABEL)"

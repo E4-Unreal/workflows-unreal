@@ -26,6 +26,7 @@ TOP_KEYS = {
     "screens",
     "changes",
     "python",
+    "server",
 }
 SECTION_KEYS: dict[str, set[str]] = {
     "ci": {"targets", "run_tests", "skip_markers"},
@@ -45,6 +46,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     "screens": {"map", "filter", "titles", "exec", "baseline", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
     "changes": {"docs", "python_only", "unreal_inputs"},
     "python": {"tests"},
+    "server": {"targets"},
 }
 
 SCREENS_MAP_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+")
@@ -307,6 +309,10 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
                 config[f"changes_{key}"] = _require_entries(raw, "changes", key)
     if "python" in raw:
         config["python_tests"] = _require_entries(raw, "python", "tests")
+    if "server" in raw:
+        server = _section(raw, "server")
+        server_targets = _require_targets(server.get("targets", ["Linux"]), "server.targets")
+        config["server"] = {"targets": server_targets}
     return config
 
 

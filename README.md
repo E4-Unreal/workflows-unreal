@@ -8,7 +8,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 
 | 경로 | 역할 |
 |---|---|
-| `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python`) 및 squash 병합 |
+| `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python` / 선택 `build-linux-server`·`build-win64-server`) 및 squash 병합 |
 | `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
 | `.github/workflows/ue-screens-cache.yml` | 발행 뒤 화면 테스트용 셰이더 캐시 갱신. 셰이더 입력이 같으면 생략 |
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 (`ue.toml` 연동) |
@@ -84,6 +84,10 @@ unreal_inputs = ["tools/data/**", "docs/planning/**"]
 # 선택. PR 검사에서 차례로 실행할 파이썬 테스트 (셸 없이 실행)
 [python]
 tests = ["uvx --with pytest-xdist pytest -q -n auto tests"]
+
+# 선택. 전용 데디케이티드 서버(TargetType.Server) 빌드·패키징 대상 (생략 시 비활성)
+# [server]
+# targets = ["Linux"]  # 허용: "Linux", "Win64" (Win64 는 build-ue-windows-image.yml with_server=true 이미지 필요)
 ```
 
 ## 변경 종류별 검사 생략과 파이썬 테스트
@@ -185,9 +189,10 @@ python3 scripts/ue_init_repo.py \
   - 호출 저장소 `release.yml` 의 `jobs.release.permissions` 에 `contents: write` 와 `pull-requests: read` 가 필요합니다(`[screens]` 저장소는 `actions: write` 도). 비공개 저장소에서 `pull-requests: read` 가 없으면 PR 제목만 나오며, 조회에 실패해도 다운로드 절은 발행됩니다.
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
-- **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
+- **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`, `[server]` 는 `linux-server-${configuration}` / `win64-server-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
+- **전용 데디케이티드 서버 (`[server]`)**: 선택 절로 생략 시 기존 저장소와 동일하게 동작합니다. 켜면 `ue-ci.yml` 이 `build-linux-server`/`build-win64-server` 를 병렬 실행해 `merge` 게이트에 반영하고, `ue-release.yml` 이 `<Project>Server-<OS>-<Configuration>-<Tag>` 아티팩트를 MinIO 와 릴리스 노트/`SHA256SUMS` 에 발행합니다. Win64 서버는 `build-ue-windows-image.yml` 의 `with_server=true`(`-set:WithServer=true`)로 빌드된 이미지가 필요합니다(기본 이미지는 서버 지원이 꺼져 있음).
 - **에셋 목록 캐시(Win64)**: 에디터 시작 때의 에셋 전체 훑기를 줄이려고 `Intermediate/CachedAssetRegistry` 를 `<windows_cache_root>\assetreg\<저장소>\<엔진 버전>\win64` 에 보관합니다. `[cache] enabled` 를 따르며 PR 은 읽기만, 기본 브랜치 릴리스가 패키징 성공 뒤 교체합니다. 엔진이 파일별 수정 시각으로 검증해 달라진 파일은 다시 읽고, `clean_cache = true` 면 읽지 않습니다.
-- **호스트 사전 빌드 훅**: `[release]` 의 `pre_build_linux`·`pre_build_windows` 를 지정하면 서브모듈 갱신·자격증명 제거 뒤, UE 컨테이너 실행 전(`Linux` 는 `chown` 전)에 러너 호스트의 `app` 폴더에서 실행합니다. 환경 변수 `UE_PREBUILD_CACHE_DIR`(Linux: `/ue-ddc` 가 있으면 `/ue-ddc/prebuild/<저장소>`, 없으면 `${RUNNER_TEMP}/ue-prebuild-cache`; Win64: `<windows_cache_root>\prebuild\<저장소>`), `REPO_NAME`, `CLEAN_CACHE`, `RELEASE_TAG` 를 전달합니다. 생략하면 빈 문자열(건너뜀)이며, TOML 에 직접 적을 때는 비어 있지 않은 문자열이어야 합니다.
+- **호스트 사전 빌드 훅**: `[release]` 의 `pre_build_linux`·`pre_build_windows` 를 지정하면 서브모듈 갱신·자격증명 제거 뒤, UE 컨테이너 실행 전(`Linux` 는 `chown` 전)에 러너 호스트의 `app` 폴더에서 실행합니다. 환경 변수 `UE_PREBUILD_CACHE_DIR`(Linux: `/ue-ddc` 가 있으면 `/ue-ddc/prebuild/<저장소>`, 없으면 `${RUNNER_TEMP}/ue-prebuild-cache`; Win64: `<windows_cache_root>\prebuild\<저장소>`; `[server]` job 은 이름 뒤에 `-server` 를 붙여 클라이언트 job 과 분리), `REPO_NAME`, `CLEAN_CACHE`, `RELEASE_TAG` 를 전달합니다. 생략하면 빈 문자열(건너뜀)이며, TOML 에 직접 적을 때는 비어 있지 않은 문자열이어야 합니다.
 - **UBT 캐시 OS 별 설정**: `[cache] ubt` 는 `true`(모두)·`false`(모두 끔) 외에 타겟 배열을 받습니다. 캐시 복사가 컴파일 단축보다 오래 걸리는 OS 만 끌 때 씁니다(예: Win64 를 빼고 `["Linux"]`).
 - **Win64 PR 검사**: `[ci] targets` 에 `"Win64"` 를 넣으면 PR 에서 Linux 와 나란히 Win64 에디터 빌드·NullRHI 테스트를 돌리고, 둘 다 통과해야 병합합니다. Windows 러너가 한 대라 새 프로젝트 기본값은 `["Linux"]` 입니다.
 - **Win64 테스트 워커 분산**: `scripts/ue_run_tests.py` 가 에디터 N개(컨트롤러 포함)를 내장 TCP 메시징으로 묶어 테스트를 나눠 실행합니다. N 은 러너의 코어·메모리로 계산하며(16코어에서 메모리 16 GiB 면 3, 32 GiB 면 6) `ue.toml` 설정은 없습니다. 계산식과 상수의 근거는 스크립트 머리에 있습니다. 리포트의 참여 워커가 시작한 수보다 적거나 워커가 도중에 끝나거나 모든 프로세스의 로그가 5분 동안 그대로면 실패합니다. 종료 코드는 테스트 실패 1, 실행 실패 3 입니다. 워커별 로그는 `TestResults/logs/`, 요약은 `TestResults/run.json` 과 Step Summary 에 남습니다. Linux 검사는 에디터 1개 그대로입니다. 로컬 실행:

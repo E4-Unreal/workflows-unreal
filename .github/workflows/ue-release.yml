@@ -66,6 +66,8 @@ jobs:
       windows_image: ${{ steps.resolve.outputs.windows_image }}
       run_linux: ${{ steps.resolve.outputs.run_linux }}
       run_win64: ${{ steps.resolve.outputs.run_win64 }}
+      run_linux_server: ${{ steps.resolve.outputs.run_linux_server }}
+      run_win64_server: ${{ steps.resolve.outputs.run_win64_server }}
       runner_linux: ${{ fromJSON(steps.cfg.outputs.config).runner_linux }}
       runner_windows: ${{ fromJSON(steps.cfg.outputs.config).runner_windows }}
     steps:
@@ -127,11 +129,14 @@ jobs:
 
           reg = os.environ["REGISTRY"].strip()
           targets = cfg["release_targets"]
+          server_targets = list((cfg.get("server") or {}).get("targets", []))
           print(f"engine_version={assoc}")
           print(f"linux_image={reg}:{cfg['linux_variant']}-linux-{assoc}")
           print(f"windows_image={reg}:{cfg['windows_variant']}-windows-{assoc}")
           print(f"run_linux={'true' if 'Linux' in targets else 'false'}")
           print(f"run_win64={'true' if 'Win64' in targets else 'false'}")
+          print(f"run_linux_server={'true' if 'Linux' in server_targets else 'false'}")
+          print(f"run_win64_server={'true' if 'Win64' in server_targets else 'false'}")
           PY
 
   build-test-package-linux:
@@ -840,15 +845,510 @@ jobs:
           path: app/TestResults/
           if-no-files-found: ignore
 
+  build-package-linux-server:
+    needs: plan
+    if: >-
+      ${{ (needs.plan.outputs.mode == 'dev' || needs.plan.outputs.mode == 'release')
+      && needs.plan.outputs.run_linux_server == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    concurrency:
+      group: ue-cache-${{ github.repository }}-linux-server
+      cancel-in-progress: false
+    outputs:
+      filename: ${{ steps.upload.outputs.filename }}
+      sha256: ${{ steps.upload.outputs.sha256 }}
+      size_bytes: ${{ steps.upload.outputs.size_bytes }}
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: git-lfs 준비
+        if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+        run: |
+          set -euo pipefail
+          if ! command -v git-lfs >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq git-lfs
+            git lfs install --skip-repo
+          fi
+
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          path: app
+          lfs: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+          submodules: false
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+
+      - name: 서브모듈 갱신 및 자격증명 제거
+        run: |
+          set -euo pipefail
+          git -C app submodule update --init --recursive
+          git -C app config --unset-all http.https://github.com/.extraheader || true
+          git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
+
+      - name: uv 준비 (사전 빌드용)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Linux 호스트 사전 빌드 (release.pre_build_linux)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
+        working-directory: app
+        env:
+          PRE_BUILD_CMD: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -d /ue-ddc ]; then
+            UE_PREBUILD_CACHE_DIR="/ue-ddc/prebuild/${REPO_NAME}-server"
+          else
+            UE_PREBUILD_CACHE_DIR="${RUNNER_TEMP}/ue-prebuild-cache-server"
+          fi
+          export UE_PREBUILD_CACHE_DIR
+          mkdir -p "$UE_PREBUILD_CACHE_DIR"
+          bash -euo pipefail -c "$PRE_BUILD_CMD"
+
+      - name: Linux UE 이미지 준비 (로컬 캐시 우선)
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "로컬 캐시 이미지 사용: $IMAGE"
+            exit 0
+          fi
+          REG_HOST="${REGISTRY%%/*}"
+          docker login "$REG_HOST" -u "$REG_USER" --password-stdin <<<"$REG_TOKEN"
+          docker pull "$IMAGE"
+
+      - name: Linux 전용 서버 빌드 · 패키징
+        id: build
+        env:
+          IMAGE: ${{ needs.plan.outputs.linux_image }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          REF_NAME: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          eval "$(python3 - <<'PY'
+          import json, os, shlex
+          c = json.loads(os.environ["CONFIG_JSON"])
+          print(f"UPROJECT_REL={shlex.quote(c['uproject'])}")
+          print(f"PROJECT_NAME={shlex.quote(c['project_name'])}")
+          print(f"PROJ_DIR={shlex.quote(str(os.path.dirname(c['uproject'])) or '.')}")
+          print(f"BUILD_CFG={shlex.quote(c['configuration'])}")
+          print(f"USE_DDC={shlex.quote('true' if c['cache_ddc'] else 'false')}")
+          print(f"USE_UBT={shlex.quote('true' if c.get('cache_ubt_linux', c.get('cache_ubt', False)) else 'false')}")
+          PY
+          )"
+
+          WORK="${GITHUB_WORKSPACE}/app"
+          mkdir -p "${WORK}/.ue-ci-home" "${WORK}/BuildArchiveServer"
+          cat > "${WORK}/.ue-ci-home/BuildConfiguration.xml" <<EOF
+          <?xml version="1.0" encoding="utf-8" ?>
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+            <ParallelExecutor>
+              <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
+            </ParallelExecutor>
+          </Configuration>
+          EOF
+
+          UBT_CACHE="/ue-ddc/ubt/${REPO_NAME}/${ENGINE_VER}/linux-server-${BUILD_CFG}"
+          if [ "$USE_UBT" = "true" ]; then
+            if [ ! -d "$UBT_CACHE" ] && [ -d "${UBT_CACHE}.prev" ]; then
+              echo "UBT 캐시 중단 복구: .prev -> 현재"
+              mv "${UBT_CACHE}.prev" "$UBT_CACHE"
+            fi
+            rm -rf "${UBT_CACHE}.new"
+            if [ "$CLEAN_CACHE" != "true" ] && [ -d "$UBT_CACHE" ]; then
+              echo "UBT 증분 캐시 복원: ${UBT_CACHE}"
+              for sub in Intermediate/Build Binaries; do
+                if [ -d "${UBT_CACHE}/${sub}" ]; then
+                  mkdir -p "${WORK}/${PROJ_DIR}/${sub}"
+                  cp -a "${UBT_CACHE}/${sub}/." "${WORK}/${PROJ_DIR}/${sub}/"
+                fi
+              done
+            fi
+          fi
+
+          DDC_ARGS=""
+          if [ "$USE_DDC" = "true" ] && [ -d /ue-ddc ]; then
+            mkdir -p /ue-ddc/ddc
+            DDC_ARGS="-v /ue-ddc/ddc:/ue-ddc -e UE_LocalDataCachePath=/ue-ddc"
+            docker run --rm -u 0 \
+              -v /ue-ddc/ddc:/ue-ddc \
+              "$IMAGE" \
+              bash -lc '[ "$(stat -c %U /ue-ddc)" = ue4 ] || chown -R ue4:ue4 /ue-ddc'
+          fi
+
+          python3 .ue-workflows/scripts/ue_inject_version.py \
+            --uproject "${WORK}/${UPROJECT_REL}" \
+            --version "$LABEL"
+
+          docker run --rm -u 0 \
+            -v "${WORK}:/workspace" \
+            "$IMAGE" \
+            bash -lc 'chown -R ue4:ue4 /workspace && chmod -R a+rwX /workspace'
+          # shellcheck disable=SC2086
+          docker run --rm \
+            -v "${WORK}:/workspace" \
+            -v "${WORK}/.ue-ci-home/BuildConfiguration.xml:/home/ue4/.config/Unreal Engine/UnrealBuildTool/BuildConfiguration.xml:ro" \
+            ${DDC_ARGS} \
+            -w /workspace \
+            "$IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              echo "=== Linux 전용 서버 패키징 ==="
+              /home/ue4/UnrealEngine/Engine/Build/BatchFiles/RunUAT.sh BuildCookRun \
+                -project="/workspace/'"$UPROJECT_REL"'" \
+                -server \
+                -serverplatform=Linux \
+                -serverconfig="'"$BUILD_CFG"'" \
+                -noclient \
+                -build -cook -stage -pak -archive \
+                -archivedirectory=/workspace/BuildArchiveServer \
+                -nop4 -utf8output -installed -buildmachine
+            '
+
+          if [ "$USE_UBT" = "true" ] && [ "$REF_NAME" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "UBT 증분 캐시 안전 교체 시작: ${UBT_CACHE}"
+            mkdir -p "$(dirname "$UBT_CACHE")" "${UBT_CACHE}.new"
+            for sub in Intermediate/Build Binaries; do
+              if [ -d "${WORK}/${PROJ_DIR}/${sub}" ]; then
+                mkdir -p "${UBT_CACHE}.new/${sub}"
+                cp -a "${WORK}/${PROJ_DIR}/${sub}/." "${UBT_CACHE}.new/${sub}/"
+              fi
+            done
+            rm -rf "${UBT_CACHE}.prev"
+            if [ -d "$UBT_CACHE" ]; then
+              mv "$UBT_CACHE" "${UBT_CACHE}.prev"
+            fi
+            if mv "${UBT_CACHE}.new" "$UBT_CACHE"; then
+              rm -rf "${UBT_CACHE}.prev"
+            else
+              [ -d "${UBT_CACHE}.prev" ] && mv "${UBT_CACHE}.prev" "$UBT_CACHE"
+              exit 1
+            fi
+          fi
+
+          ARCHIVE_STEM="${PROJECT_NAME}Server-Linux-${BUILD_CFG}-${LABEL}"
+          python3 .ue-workflows/scripts/ue_artifacts.py prepare-dir \
+            --archive-dir "${WORK}/BuildArchiveServer" \
+            --folder-name "$ARCHIVE_STEM"
+          ARCHIVE_NAME="${ARCHIVE_STEM}.tar.gz"
+          tar -C "${WORK}/BuildArchiveServer" -czf "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" "$ARCHIVE_STEM"
+          echo "archive_file=${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
+          ls -lh "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}"
+          df -h "${GITHUB_WORKSPACE}"
+
+      - name: Linux 전용 서버 아티팩트 멀티파트 업로드 (MinIO)
+        id: upload
+        env:
+          ARCHIVE_FILE: ${{ steps.build.outputs.archive_file }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
+          ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          uv run --script .ue-workflows/scripts/ue_artifacts.py upload \
+            --file "$ARCHIVE_FILE" \
+            --repo-name "$REPO_NAME" \
+            --label "$LABEL" \
+            --endpoint "$ENDPOINT" \
+            --bucket "$BUCKET" \
+            --github-output "$GITHUB_OUTPUT"
+
+  build-package-win64-server:
+    needs: plan
+    if: >-
+      ${{ (needs.plan.outputs.mode == 'dev' || needs.plan.outputs.mode == 'release')
+      && needs.plan.outputs.run_win64_server == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner_windows }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    concurrency:
+      group: ue-cache-${{ github.repository }}-win64-server
+      cancel-in-progress: false
+    outputs:
+      filename: ${{ steps.upload.outputs.filename }}
+      sha256: ${{ steps.upload.outputs.sha256 }}
+      size_bytes: ${{ steps.upload.outputs.size_bytes }}
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ inputs.workflows_ref }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: uv 준비
+        shell: pwsh
+        run: ./.ue-workflows/scripts/ue_setup_uv.ps1
+
+      - name: git-lfs 준비
+        if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command git-lfs -ErrorAction SilentlyContinue)) {
+            $ver = "3.6.1"
+            $zip = Join-Path $env:RUNNER_TEMP "git-lfs.zip"
+            $dir = Join-Path $env:RUNNER_TEMP "git-lfs-bin"
+            Invoke-WebRequest -Uri "https://github.com/git-lfs/git-lfs/releases/download/v${ver}/git-lfs-windows-amd64-v${ver}.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $exeDir = Split-Path -Parent (Get-ChildItem -Path $dir -Recurse -Filter "git-lfs.exe" | Select-Object -First 1 -ExpandProperty FullName)
+            $exeDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$exeDir;$env:PATH"
+            git lfs install --skip-repo
+          }
+
+      - name: 대상 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          path: app
+          lfs: ${{ fromJSON(needs.plan.outputs.config).lfs }}
+          submodules: false
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+
+      - name: 서브모듈 갱신 및 자격증명 제거
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git -C app submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C app config --unset-all http.https://github.com/.extraheader 2>$null
+          git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
+          $global:LASTEXITCODE = 0
+
+      - name: Win64 호스트 사전 빌드 (release.pre_build_windows)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_windows != '' }}
+        working-directory: app
+        shell: pwsh
+        env:
+          PRE_BUILD_CMD: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_windows }}
+          WINDOWS_CACHE_ROOT: ${{ fromJSON(needs.plan.outputs.config).windows_cache_root }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:UE_PREBUILD_CACHE_DIR = Join-Path $env:WINDOWS_CACHE_ROOT "prebuild\$env:REPO_NAME-server"
+          New-Item -ItemType Directory -Force -Path $env:UE_PREBUILD_CACHE_DIR | Out-Null
+          pwsh -NoProfile -Command $env:PRE_BUILD_CMD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          REGISTRY: ${{ inputs.registry }}
+          REG_USER: ${{ secrets.UE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          docker image inspect $env:IMAGE *> $null
+          if ($LASTEXITCODE -ne 0) {
+            $regHost = $env:REGISTRY.Split('/')[0]
+            $env:REG_TOKEN | docker login $regHost -u $env:REG_USER --password-stdin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            docker pull $env:IMAGE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Win64 전용 서버 빌드 · 패키징
+        id: build
+        shell: pwsh
+        env:
+          IMAGE: ${{ needs.plan.outputs.windows_image }}
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          REF_NAME: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = $env:CONFIG_JSON | ConvertFrom-Json
+          $work = Join-Path $env:GITHUB_WORKSPACE "app"
+          $uprojectWin = $cfg.uproject.Replace('/', '\')
+          $projDir = Split-Path -Path $uprojectWin -Parent
+          $projRoot = if ($projDir) { Join-Path $work $projDir } else { $work }
+          $buildCfg = $cfg.configuration
+          $cacheRoot = $cfg.windows_cache_root
+
+          $bcDirHost = Join-Path $work ".ue-ci-home"
+          New-Item -ItemType Directory -Force -Path "$work\BuildArchiveServer", $bcDirHost | Out-Null
+
+          @"
+          <?xml version="1.0" encoding="utf-8" ?>
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+            <ParallelExecutor>
+              <MemoryPerActionBytes>2147483648</MemoryPerActionBytes>
+            </ParallelExecutor>
+          </Configuration>
+          "@ | Set-Content -Path (Join-Path $bcDirHost "BuildConfiguration.xml") -Encoding utf8
+          $copyBcCmd = "`$bcDir = Join-Path `$env:APPDATA 'Unreal Engine\UnrealBuildTool'; New-Item -ItemType Directory -Force -Path `$bcDir | Out-Null; Copy-Item 'C:\workspace\.ue-ci-home\BuildConfiguration.xml' (Join-Path `$bcDir 'BuildConfiguration.xml') -Force"
+
+          $ubtCache = Join-Path $cacheRoot "ubt\$env:REPO_NAME\$env:ENGINE_VER\win64-server-$buildCfg"
+          $ubtPrev = "${ubtCache}.prev"
+          $ubtNew = "${ubtCache}.new"
+          if ($cfg.cache_ubt_win64) {
+            if (-not (Test-Path $ubtCache) -and (Test-Path $ubtPrev)) {
+              Write-Host "UBT 캐시 중단 복구: .prev -> 현재"
+              Move-Item -Path $ubtPrev -Destination $ubtCache
+            }
+            if (Test-Path $ubtNew) { Remove-Item -Recurse -Force $ubtNew }
+            if ($env:CLEAN_CACHE -ne "true" -and (Test-Path $ubtCache)) {
+              Write-Host "UBT 증분 캐시 복원: $ubtCache"
+              foreach ($sub in @("Intermediate\Build", "Binaries")) {
+                $src = Join-Path $ubtCache $sub
+                $dst = Join-Path $projRoot $sub
+                if (Test-Path $src) {
+                  New-Item -ItemType Directory -Force -Path $dst | Out-Null
+                  robocopy $src $dst /E /R:1 /W:1 /NP /NFL /NDL | Out-Null
+                  if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+                  $global:LASTEXITCODE = 0
+                }
+              }
+            }
+          }
+
+          $ddcArgs = @()
+          if ($cfg.cache_ddc) {
+            $ddcHost = Join-Path $cacheRoot "ddc"
+            New-Item -ItemType Directory -Force -Path $ddcHost | Out-Null
+            $ddcArgs = @("-v", "${ddcHost}:C:\ue-ddc", "-e", "UE-LocalDataCachePath=C:\ue-ddc")
+          }
+
+          uv run --script .ue-workflows/scripts/ue_inject_version.py `
+            --uproject "$work\$uprojectWin" `
+            --version $env:LABEL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Win64 전용 서버 패키징 ==="
+          $pkgArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-server-pkg", "-v", "${work}:C:\workspace") + $ddcArgs + @(
+            "-w", "C:\workspace",
+            $env:IMAGE,
+            "powershell", "-NoProfile", "-Command",
+            "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\RunUAT.bat' BuildCookRun -project='C:\workspace\$uprojectWin' -server -serverplatform=Win64 -serverconfig='$buildCfg' -noclient -build -cook -stage -pak -archive -archivedirectory='C:\workspace\BuildArchiveServer' -nop4 -utf8output -installed -buildmachine; exit `$LASTEXITCODE"
+          )
+          docker rm -f "$env:CONTAINER_BASE-server-pkg" *> $null
+          & docker @pkgArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($cfg.cache_ubt_win64 -and $env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH") {
+            Write-Host "UBT 증분 캐시 안전 교체 시작: $ubtCache"
+            New-Item -ItemType Directory -Force -Path $ubtNew | Out-Null
+            foreach ($sub in @("Intermediate\Build", "Binaries")) {
+              $src = Join-Path $projRoot $sub
+              $dst = Join-Path $ubtNew $sub
+              if (Test-Path $src) {
+                New-Item -ItemType Directory -Force -Path $dst | Out-Null
+                robocopy $src $dst /E /R:1 /W:1 /NP /NFL /NDL | Out-Null
+                if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+                $global:LASTEXITCODE = 0
+              }
+            }
+            if (Test-Path $ubtPrev) { Remove-Item -Recurse -Force $ubtPrev }
+            if (Test-Path $ubtCache) { Move-Item -Path $ubtCache -Destination $ubtPrev }
+            try {
+              Move-Item -Path $ubtNew -Destination $ubtCache
+              if (Test-Path $ubtPrev) { Remove-Item -Recurse -Force $ubtPrev }
+            } catch {
+              if (-not (Test-Path $ubtCache) -and (Test-Path $ubtPrev)) {
+                Move-Item -Path $ubtPrev -Destination $ubtCache
+              }
+              throw
+            }
+          }
+
+          $archiveStem = "$($cfg.project_name)Server-Win64-$buildCfg-$($env:LABEL)"
+          uv run --script .ue-workflows/scripts/ue_artifacts.py prepare-dir `
+            --archive-dir "$work\BuildArchiveServer" `
+            --folder-name $archiveStem
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archiveName = "${archiveStem}.zip"
+          $archivePath = Join-Path $env:GITHUB_WORKSPACE $archiveName
+          Compress-Archive -Path (Join-Path "$work\BuildArchiveServer" $archiveStem) -DestinationPath $archivePath -Force
+          $sizeMb = [math]::Round((Get-Item $archivePath).Length / 1MB, 1)
+          Write-Host "Win64 전용 서버 아카이브 생성 완료: $archiveName (${sizeMb} MB)"
+          "archive_file=$archivePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Win64 서버 컨테이너 정리 (취소·실패로 남은 것)
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          CONTAINER_BASE: ue-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker rm -f "$env:CONTAINER_BASE-server-pkg" *> $null
+          $global:LASTEXITCODE = 0
+
+      - name: Win64 전용 서버 아티팩트 멀티파트 업로드 (MinIO)
+        id: upload
+        shell: pwsh
+        env:
+          ARCHIVE_FILE: ${{ steps.build.outputs.archive_file }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
+          ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv run --script .ue-workflows/scripts/ue_artifacts.py upload `
+            --file $env:ARCHIVE_FILE `
+            --repo-name $env:REPO_NAME `
+            --label $env:LABEL `
+            --endpoint $env:ENDPOINT `
+            --bucket $env:BUCKET `
+            --github-output $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   publish:
-    needs: [plan, build-test-package-linux, build-test-package-win64]
+    needs: [plan, build-test-package-linux, build-test-package-win64, build-package-linux-server, build-package-win64-server]
     if: >-
       ${{ always()
       && needs.plan.result == 'success'
       && (needs.plan.outputs.mode == 'dev' || needs.plan.outputs.mode == 'release')
       && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-linux.result == 'skipped')
       && (needs.build-test-package-win64.result == 'success' || needs.build-test-package-win64.result == 'skipped')
-      && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-win64.result == 'success') }}
+      && (needs.build-package-linux-server.result == 'success' || needs.build-package-linux-server.result == 'skipped')
+      && (needs.build-package-win64-server.result == 'success' || needs.build-package-win64-server.result == 'skipped')
+      && (needs.build-test-package-linux.result == 'success' || needs.build-test-package-win64.result == 'success' || needs.build-package-linux-server.result == 'success' || needs.build-package-win64-server.result == 'success') }}
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 20
     # permissions 생략: 호출 쪽 권한 상속(contents: write 필수, pull-requests: read·actions: write 선택). 여기서 요구하면 권한을 주지 않은 호출 저장소는 시작부터 실패
@@ -909,6 +1409,10 @@ jobs:
           LIN_SHA: ${{ needs.build-test-package-linux.outputs.sha256 }}
           WIN_FILE: ${{ needs.build-test-package-win64.outputs.filename }}
           WIN_SHA: ${{ needs.build-test-package-win64.outputs.sha256 }}
+          LIN_SRV_FILE: ${{ needs.build-package-linux-server.outputs.filename }}
+          LIN_SRV_SHA: ${{ needs.build-package-linux-server.outputs.sha256 }}
+          WIN_SRV_FILE: ${{ needs.build-package-win64-server.outputs.filename }}
+          WIN_SRV_SHA: ${{ needs.build-package-win64-server.outputs.sha256 }}
           ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
           ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
         run: |
@@ -927,6 +1431,14 @@ jobs:
           if [ -n "$LIN_FILE" ]; then
             ASSETS+=(--asset Linux "$LIN_FILE" "$LIN_SHA" "${BASE_URL}/${LIN_FILE}")
             echo "${LIN_SHA}  ${LIN_FILE}" >> "$SUMS"
+          fi
+          if [ -n "$LIN_SRV_FILE" ]; then
+            ASSETS+=(--asset LinuxServer "$LIN_SRV_FILE" "$LIN_SRV_SHA" "${BASE_URL}/${LIN_SRV_FILE}")
+            echo "${LIN_SRV_SHA}  ${LIN_SRV_FILE}" >> "$SUMS"
+          fi
+          if [ -n "$WIN_SRV_FILE" ]; then
+            ASSETS+=(--asset Win64Server "$WIN_SRV_FILE" "$WIN_SRV_SHA" "${BASE_URL}/${WIN_SRV_FILE}")
+            echo "${WIN_SRV_SHA}  ${WIN_SRV_FILE}" >> "$SUMS"
           fi
 
           SCREEN_ARGS=()

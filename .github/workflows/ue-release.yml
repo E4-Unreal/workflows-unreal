@@ -621,6 +621,25 @@ jobs:
             }
           }
 
+          $assetCache = Join-Path $cacheRoot "assetreg\$env:REPO_NAME\$env:ENGINE_VER\win64"
+          $assetPrev = "${assetCache}.prev"
+          $assetNew = "${assetCache}.new"
+          $assetDir = Join-Path $projRoot "Intermediate\CachedAssetRegistry"
+          if ($cfg.cache_enabled) {
+            if (-not (Test-Path $assetCache) -and (Test-Path $assetPrev)) {
+              Write-Host "에셋 목록 캐시 중단 복구: .prev -> 현재"
+              Move-Item -Path $assetPrev -Destination $assetCache
+            }
+            if (Test-Path $assetNew) { Remove-Item -Recurse -Force $assetNew }
+            if ($env:CLEAN_CACHE -ne "true" -and (Test-Path $assetCache)) {
+              Write-Host "에셋 목록 캐시 복원: $assetCache"
+              New-Item -ItemType Directory -Force -Path $assetDir | Out-Null
+              robocopy $assetCache $assetDir /E /R:1 /W:1 /NP /NFL /NDL | Out-Null
+              if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+              $global:LASTEXITCODE = 0
+            }
+          }
+
           $ddcArgs = @()
           if ($cfg.cache_ddc) {
             $ddcHost = Join-Path $cacheRoot "ddc"
@@ -691,6 +710,25 @@ jobs:
             } catch {
               if (-not (Test-Path $ubtCache) -and (Test-Path $ubtPrev)) {
                 Move-Item -Path $ubtPrev -Destination $ubtCache
+              }
+              throw
+            }
+          }
+
+          if ($cfg.cache_enabled -and $env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH" -and (Test-Path $assetDir)) {
+            Write-Host "에셋 목록 캐시 안전 교체 시작: $assetCache"
+            New-Item -ItemType Directory -Force -Path $assetNew | Out-Null
+            robocopy $assetDir $assetNew /E /R:1 /W:1 /NP /NFL /NDL | Out-Null
+            if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+            $global:LASTEXITCODE = 0
+            if (Test-Path $assetPrev) { Remove-Item -Recurse -Force $assetPrev }
+            if (Test-Path $assetCache) { Move-Item -Path $assetCache -Destination $assetPrev }
+            try {
+              Move-Item -Path $assetNew -Destination $assetCache
+              if (Test-Path $assetPrev) { Remove-Item -Recurse -Force $assetPrev }
+            } catch {
+              if (-not (Test-Path $assetCache) -and (Test-Path $assetPrev)) {
+                Move-Item -Path $assetPrev -Destination $assetCache
               }
               throw
             }

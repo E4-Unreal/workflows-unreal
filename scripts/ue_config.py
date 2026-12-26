@@ -33,19 +33,20 @@ SECTION_KEYS: dict[str, set[str]] = {
     "engine": {"linux_variant", "windows_variant", "max_parallel_actions"},
     "cache": {"enabled", "ddc", "ubt", "windows_cache_root"},
     "runners": {"light", "linux", "windows"},
-    "screens": {"map", "exec", "baseline", "titles", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
+    # exec·baseline·max_* 는 더 쓰지 않는 키. 기존 ue.toml 호환용으로만 받음
+    "screens": {"map", "filter", "titles", "exec", "baseline", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio"},
     "changes": {"docs", "python_only", "unreal_inputs"},
     "python": {"tests"},
 }
 
-# 다른 화소가 이 비율을 넘으면 화면이 바뀐 것으로 판정 (ue_screens.py check)
-SCREENS_MAX_RATIO = 0.0005  # 화면 전체
-SCREENS_MAX_TILE_RATIO = 0.1  # 가장 나쁜 32x32 칸
-SCREENS_MAX_STRONG_TILE_RATIO = 0.02  # 세게 바뀐 화소만 센 칸. 글자 획 하나의 변화 검출
-
 SCREENS_MAP_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+")
-# `=`·따옴표는 엔진의 다른 명령행 인자로 읽힐 수 있어 제외
-SCREENS_EXEC_RE = re.compile(r"[A-Za-z0-9_., /-]+")
+# 콘솔 명령(Automation RunTests)에 넣는 값이라 구분 문자 제외
+SCREENS_FILTER_RE = re.compile(r"[A-Za-z0-9_.+-]+")
+SCREENS_LEGACY_KEYS = ("exec", "baseline", "max_ratio", "max_tile_ratio", "max_strong_tile_ratio")
+SCREENS_NEEDS_FILTER = (
+    "[screens] 에 filter 필요: exec·baseline 촬영 방식은 지원 종료, 화면 자동화 테스트를 추가하고 "
+    'filter = "<테스트 이름 앞부분>" 지정'
+)
 REPO_PATH_PART_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
 
 
@@ -130,12 +131,6 @@ def _require_entries(raw: dict[str, Any], name: str, key: str) -> list[str]:
     return _require_str_list(value, f"{name}.{key}")
 
 
-def _require_ratio(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1:
-        raise ConfigError(f"{field} 검증 실패: 0 이상 1 미만 숫자 필요")
-    return float(value)
-
-
 def _require_repo_path(value: Any, field: str) -> str:
     """저장소 안 정규화된 상대 경로만 허용 (`..`·절대 경로·드라이브 문자·역슬래시 거부)."""
     path = _require_str(value, field)
@@ -146,10 +141,16 @@ def _require_repo_path(value: Any, field: str) -> str:
     return path
 
 
-def _screens(raw: dict[str, Any], ci_targets: list[str]) -> dict[str, Any]:
-    """기준 화면 검사 설정."""
+def _screens(raw: dict[str, Any], ci_targets: list[str], uproject: str) -> dict[str, Any]:
+    """기준 화면 검사 설정.
+
+    filter 가 없는 옛 형식(exec·baseline)은 배포·변경 분류가 계속 동작하도록 받고,
+    화면 검사에서만 실패.
+    """
     screens = _section(raw, "screens")
-    missing = sorted({"map", "exec", "baseline", "titles"} - set(screens))
+    legacy = "filter" not in screens
+    required = {"map", "titles"} | ({"exec", "baseline"} if legacy else set())
+    missing = sorted(required - set(screens))
     if missing:
         raise ConfigError(f"[screens] 검증 실패: 필수 항목 누락 {', '.join(missing)}")
     if "Win64" not in ci_targets:
@@ -158,29 +159,36 @@ def _screens(raw: dict[str, Any], ci_targets: list[str]) -> dict[str, Any]:
     map_name = _require_str(screens["map"], "screens.map")
     if not SCREENS_MAP_RE.fullmatch(map_name):
         raise ConfigError(f"screens.map 검증 실패: /Game/... 형식 필요 ({map_name!r})")
-    command = _require_str(screens["exec"], "screens.exec")
-    if command.count("{out}") != 1 or not SCREENS_EXEC_RE.fullmatch(command.replace("{out}", "")):
-        raise ConfigError(
-            f"screens.exec 검증 실패: {{out}} 하나와 영문·숫자·공백·_.,/- 만 허용 ({command!r})"
-        )
     titles = _require_repo_path(screens["titles"], "screens.titles")
     if not titles.endswith(".json"):
         raise ConfigError(f"screens.titles 검증 실패: .json 확장자 필요 ({titles})")
+
+    if legacy:
+        print(f"::warning title=ue_config::{SCREENS_NEEDS_FILTER}", file=sys.stderr)
+        test_filter = ""
+        baseline = _require_repo_path(screens["baseline"], "screens.baseline")
+    else:
+        ignored = [key for key in SCREENS_LEGACY_KEYS if key in screens]
+        if ignored:
+            print(
+                f"::warning title=ue_config::[screens] 의 {', '.join(ignored)} 는 더 쓰지 않음 "
+                "(기준 위치는 엔진이 정하고 허용 오차는 화면 테스트에서 지정)",
+                file=sys.stderr,
+            )
+        test_filter = _require_str(screens["filter"], "screens.filter")
+        if not SCREENS_FILTER_RE.fullmatch(test_filter):
+            raise ConfigError(
+                f"screens.filter 검증 실패: 영문·숫자·_.+- 만 허용 ({test_filter!r})"
+            )
+        # 엔진 스크린샷 비교의 기준 위치: <프로젝트>/Test/Screenshots/<맵 이름>
+        project_dir = uproject.rpartition("/")[0]
+        parts = [project_dir, "Test/Screenshots", map_name.rpartition("/")[2]]
+        baseline = "/".join(part for part in parts if part)
     return {
         "map": map_name,
-        "exec": command,
-        "baseline": _require_repo_path(screens["baseline"], "screens.baseline"),
+        "filter": test_filter,
+        "baseline": baseline,
         "titles": titles,
-        "max_ratio": _require_ratio(
-            screens.get("max_ratio", SCREENS_MAX_RATIO), "screens.max_ratio"
-        ),
-        "max_tile_ratio": _require_ratio(
-            screens.get("max_tile_ratio", SCREENS_MAX_TILE_RATIO), "screens.max_tile_ratio"
-        ),
-        "max_strong_tile_ratio": _require_ratio(
-            screens.get("max_strong_tile_ratio", SCREENS_MAX_STRONG_TILE_RATIO),
-            "screens.max_strong_tile_ratio",
-        ),
     }
 
 
@@ -271,7 +279,7 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         "runner_windows": runner_windows,
     }
     if "screens" in raw:  # 절이 없는 저장소의 출력은 그대로 유지
-        config["screens"] = _screens(raw, ci_targets)
+        config["screens"] = _screens(raw, ci_targets, uproject)
     if "changes" in raw:
         config["changes_docs"] = _require_entries(raw, "changes", "docs")
         for key in ("python_only", "unreal_inputs"):

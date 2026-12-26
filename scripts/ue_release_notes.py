@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -41,7 +42,12 @@ HIDDEN_RE = re.compile(
 )
 CODE_OR_LT_RE = re.compile(rf"(?P<code>{CODE_SPAN})|<")
 
-SCENE_FILE_RE = re.compile(r"(?P<name>[A-Za-z0-9_-]+)\.jpg")
+# 기준 화면 폴더 안 상대 경로: 화면 테스트(<장면>/<플랫폼>/<렌더러>/Approved.png) 또는 옛 형식(<장면>.jpg)
+SCENE_FILE_RE = re.compile(
+    r"(?P<test>[A-Za-z0-9_-]+)/[A-Za-z0-9_]+/[A-Za-z0-9_]+/Approved\.png"
+    r"|(?P<jpg>[A-Za-z0-9_-]+)\.jpg"
+)
+CONFIG_PATH = ".github/config/ue.toml"
 
 GhRunner = Callable[[list[str]], str]
 
@@ -267,6 +273,32 @@ def _scene_titles(repo_dir: Path, sha: str, path: str) -> dict[str, str]:
         return {}
 
 
+def _scenes_at(root: Path, ref: str, folder: str) -> dict[str, list[tuple[str, str]]]:
+    """ref 의 기준 화면 폴더에서 장면 이름별 (경로, blob sha) 목록."""
+    listing = _git(root, "ls-tree", "-r", "-z", ref, "--", f"{folder}/")
+    scenes: dict[str, list[tuple[str, str]]] = {}
+    for entry in filter(None, listing.split("\0")):
+        meta, _, path = entry.partition("\t")
+        match = SCENE_FILE_RE.fullmatch(path.removeprefix(f"{folder}/"))
+        if match:
+            name = match["test"] or match["jpg"]
+            scenes.setdefault(name, []).append((path, meta.split()[2]))
+    return scenes
+
+
+def _previous_scenes(root: Path, ref: str, folder: str) -> dict[str, list[tuple[str, str]]]:
+    """이전 판의 기준 화면. 지금 위치에 없으면 그 판의 ue.toml 이 가리키던 옛 폴더에서 조회."""
+    scenes = _scenes_at(root, ref, folder)
+    if scenes:
+        return scenes
+    try:
+        config = tomllib.loads(_git(root, "show", f"{ref}:{CONFIG_PATH}"))
+        old = config["screens"]["baseline"]
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        return {}
+    return _scenes_at(root, ref, old) if isinstance(old, str) else {}
+
+
 def screen_changes(repo: str, previous_tag: str, sha: str, source: ScreenSource) -> ScreenChanges:
     """이전 판과 이번 커밋 사이에 바뀐 기준 화면을 이전·이후로 정리."""
     root, baseline = source.repo_dir, source.settings["baseline"]
@@ -274,27 +306,23 @@ def screen_changes(repo: str, previous_tag: str, sha: str, source: ScreenSource)
     def commit(ref: str) -> str:
         return _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
 
-    def scenes_at(ref: str) -> list[str]:
-        paths = _git(root, "ls-tree", "-z", "--name-only", ref, "--", f"{baseline}/").split("\0")
-        return [m["name"] for path in paths if (m := SCENE_FILE_RE.fullmatch(Path(path).name))]
-
     after = commit(sha)
     before = commit(_compare_ref(previous_tag)) if previous_tag else ""
-    if not before or not scenes_at(before):
-        count = len(scenes_at(after))
-        return ScreenChanges([f"기준 화면 {count}장 추가"], 0) if count else NO_SCREENS
+    new = _scenes_at(root, after, baseline)
+    old = _previous_scenes(root, before, baseline) if before else {}
+    if not old:
+        return ScreenChanges([f"기준 화면 {len(new)}장 추가"], 0) if new else NO_SCREENS
 
-    # Compare API 는 파일 300개에서 잘려 git 으로 조회
-    fields = _git(
-        root, "diff", "--name-status", "--no-renames", "-z", before, after, "--", f"{baseline}/"
-    ).split("\0")
-    changes: dict[str, list[str]] = {"M": [], "A": [], "D": []}
-    for status, path in zip(fields[::2], fields[1::2]):
-        folder, _, filename = path.rpartition("/")
-        match = SCENE_FILE_RE.fullmatch(filename)
-        if folder == baseline and match and status in changes:
-            changes[status].append(match["name"])
-    if not any(changes.values()):
+    def blobs(files: list[tuple[str, str]]) -> list[str]:
+        return [blob for _, blob in files]
+
+    pictured = [
+        (name, "M" if name in old else "A")
+        for name in sorted(new)
+        if name not in old or blobs(old[name]) != blobs(new[name])
+    ]
+    removed = sorted(old.keys() - new.keys())
+    if not pictured and not removed:
         return NO_SCREENS
 
     titles = _scene_titles(root, after, source.settings["titles"])
@@ -302,24 +330,23 @@ def screen_changes(repo: str, previous_tag: str, sha: str, source: ScreenSource)
     def label(name: str) -> str:
         return _escape_html(titles.get(name) or name)
 
-    def image(alt: str, ref: str, name: str) -> str:
-        return f"![{alt}](https://github.com/{repo}/blob/{ref}/{baseline}/{name}.jpg?raw=true)"
+    def image(alt: str, ref: str, path: str) -> str:
+        return f"![{alt}](https://github.com/{repo}/blob/{ref}/{path}?raw=true)"
 
-    pictured = sorted([(name, "M") for name in changes["M"]] + [(n, "A") for n in changes["A"]])
     blocks = []
     for name, status in pictured[:MAX_COMPARISONS]:
         if status == "M":
-            header, cells = "| 이전 | 이후 |\n|---|---|", [image("이전", before, name)]
+            header, cells = "| 이전 | 이후 |\n|---|---|", [image("이전", before, old[name][0][0])]
         else:
             header, cells = "| 이후 |\n|---|", []
-        cells.append(image("이후", after, name))
+        cells.append(image("이후", after, new[name][0][0]))
         suffix = "" if status == "M" else " (새 화면)"
         blocks.append(f"**{label(name)}{suffix}**\n\n{header}\n| {' | '.join(cells)} |")
     rest = [label(name) for name, _ in pictured[MAX_COMPARISONS:]]
     if rest:
         blocks.append(f"그 밖에 바뀐 화면: {', '.join(rest)}")
-    if changes["D"]:
-        blocks.append(f"없어진 화면: {', '.join(label(name) for name in changes['D'])}")
+    if removed:
+        blocks.append(f"없어진 화면: {', '.join(label(name) for name in removed)}")
     return ScreenChanges(blocks, min(len(pictured), MAX_COMPARISONS))
 
 

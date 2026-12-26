@@ -15,7 +15,7 @@ sequenceDiagram
   participant GH as GitHub Release
   participant Screens as screens-cache
   participant Key as 캐시 키
-  participant Editor as 에디터 촬영
+  participant Editor as 에디터 화면 테스트
 
   Trigger->>Plan: 판·모드·이전 태그 결정
   alt dry_run=true
@@ -50,7 +50,7 @@ sequenceDiagram
         Key-->>Screens: 최신, 갱신 생략
       else 다르거나 오래됨
         Key-->>Screens: 갱신 필요
-        Screens->>Editor: 빌드·촬영
+        Screens->>Editor: 빌드·화면 테스트
         Editor-->>Screens: 새 캐시
         Screens->>Key: 캐시 교체 뒤 키 저장
       end

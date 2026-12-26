@@ -83,7 +83,7 @@ jobs:
   screens-cache:
     needs: plan
     if: >-
-      ${{ fromJSON(needs.plan.outputs.config).screens.map != ''
+      ${{ fromJSON(needs.plan.outputs.config).screens.filter != ''
       && fromJSON(needs.plan.outputs.config).cache_ddc }}
     runs-on: ${{ needs.plan.outputs.runner_windows }}
     timeout-minutes: 150
@@ -179,7 +179,7 @@ jobs:
           Write-Host $line
           $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: 에디터 빌드 및 화면 촬영
+      - name: 에디터 빌드 및 화면 테스트
         if: ${{ steps.key.outputs.fresh != 'true' }}
         timeout-minutes: 100
         shell: pwsh

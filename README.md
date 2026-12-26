@@ -10,7 +10,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 |---|---|
 | `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python`) 및 squash 병합 |
 | `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
-| `.github/workflows/ue-screens-cache.yml` | 발행 뒤 화면 촬영용 셰이더 캐시 갱신. 셰이더 입력이 같으면 생략 |
+| `.github/workflows/ue-screens-cache.yml` | 발행 뒤 화면 테스트용 셰이더 캐시 갱신. 셰이더 입력이 같으면 생략 |
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 (`ue.toml` 연동) |
 | `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
 | `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
@@ -21,9 +21,9 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_inject_version.py` | 패키징 전 `Config/DefaultGame.ini` `ProjectVersion` 안전 주입 |
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드·이전 판 태그 결정 |
 | `scripts/ue_release_notes.py` | 이전 판 이후 병합된 PR 의 릴리즈 노트·화면 비교를 모아 Release 본문 생성 |
-| `scripts/ue_screens.py` | 게임 화면 촬영(`capture`)·기준 화면 비교(`check`)·교체(`accept`), 엔진 촬영 인자 정의 (`[screens]` 저장소만) |
-| `scripts/ue_screens_cache.py` | 화면 촬영용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`)·갱신 필요 판정(`fresh`) |
-| `scripts/ue_screens_run.ps1`, `scripts/ue_screens_container.ps1` | 러너에서 촬영 컨테이너 실행, 컨테이너 안 촬영 |
+| `scripts/ue_screens.py` | 화면 테스트 실행(`run`)·판정(`check`)·기준 화면 교체(`accept`), 엔진 실행 인자 정의 (`[screens]` 저장소만) |
+| `scripts/ue_screens_cache.py` | 화면 테스트용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`)·갱신 필요 판정(`fresh`) |
+| `scripts/ue_screens_run.ps1`, `scripts/ue_screens_container.ps1` | 러너에서 화면 테스트 컨테이너 실행, 컨테이너 안 준비와 `ue_screens.py run` 호출 |
 | `scripts/ue_run_tests.py`, `scripts/ue_run_tests.ps1` | 자동화 테스트를 에디터 여러 개에 나눠 실행(Win64). 컨테이너 안에서 엔진에 든 파이썬으로 실행 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
 | `scripts/ue_test_proof.py` | PR 테스트 통과 기록 저장(`record`)·배포 전 조회(`check`) |
@@ -64,15 +64,11 @@ light = "arc-linux-low"
 linux = "arc-linux-xlarge"
 windows = "vm-windows-xlarge"
 
-# 선택. 있으면 PR 마다 화면을 찍어 기준 화면과 비교 (ci.targets 에 "Win64" 필요)
+# 선택. 있으면 PR 마다 화면 테스트를 돌려 기준 화면과 비교 (ci.targets 에 "Win64" 필요)
 [screens]
 map = "/Game/Maps/L_Main"
-exec = "scalability 3,MyGame.CaptureScreens {out}"  # {out} 은 PNG 를 쓸 폴더
-baseline = "docs/ui/screens"
-titles = "docs/ui/screens/titles.json"  # {"01_main": "첫 화면"}
-max_ratio = 0.0005     # 선택. 다른 화소의 전체 비율 한계
-max_tile_ratio = 0.1   # 선택. 가장 나쁜 32x32 칸의 비율 한계
-max_strong_tile_ratio = 0.02  # 선택. 채널 차가 32 를 넘는 화소만 센 칸의 비율 한계 (글자 획 하나)
+filter = "MyGameScreens."  # 화면 테스트 이름 앞부분. test_filter 에 걸리지 않는 이름
+titles = "MyGame/Test/Screenshots/L_Main/titles.json"  # {"01_main": "첫 화면"}
 
 # 선택. 이 경로만 바뀐 PR 은 검사 생략
 [changes]
@@ -93,7 +89,7 @@ CI 는 변경 종류로 테스트를 골라 돌리지 않습니다. 문서만 �
 
 - 문서 생략 조건 (모두 참): PR 번호가 있음, `run_windows_test`·`clean_cache` 가 꺼짐, `[changes] docs` 가 있음, 바뀐 파일이 1개 이상, 모든 파일이 목록에 맞음.
 - 파이썬 생략 조건 (모두 참): 위 조건에서 목록만 `docs` + `python_only` 로 넓힘, `python_only` 와 `[python] tests` 가 있음.
-- 목록에 맞아도 전체 검사: `unreal_inputs` 에 맞는 파일(대소문자 무시), 기준 화면 폴더(`[screens] baseline`) 아래 파일과 `titles` 파일(대소문자 무시), `.github/config/ue.toml`.
+- 목록에 맞아도 전체 검사: `unreal_inputs` 에 맞는 파일(대소문자 무시), 기준 화면 폴더(`<프로젝트>/Test/Screenshots/<맵 이름>`) 아래 파일과 `titles` 파일(대소문자 무시), `.github/config/ue.toml`.
 - 글롭은 `**`(0개 이상 폴더)와 `*`(`/` 를 넘지 않음)만 해석하고 대소문자를 구분합니다. 나머지 문자는 그대로 비교합니다.
 - `python_only`·`unreal_inputs` 는 새 키라, 이 판보다 앞선 `v1` 은 오류로 거부합니다. `v1` 이 옮겨진 뒤 추가합니다.
 - 모르면 전체를 돕니다. 변경 목록 조회에 실패하면 검사가 실패해 병합되지 않습니다.
@@ -101,20 +97,30 @@ CI 는 변경 종류로 테스트를 골라 돌리지 않습니다. 문서만 �
 
 ## 기준 화면 검사
 
-`[screens]` 를 켜면 `test-win64` 가 자동화 테스트 뒤 GPU 없이(`-warp`) 게임 화면을 찍어 저장소의 기준 화면과 비교합니다. 다르거나, 찍히지 않은 장면이 있거나, 기준에 없는 장면이 있으면 검사가 실패해 병합되지 않습니다. 이전·지금·차이를 나란히 놓은 그림은 `Unreal-Screens-Win64` artifact 에 올립니다. 절이 없는 저장소에서는 아무것도 달라지지 않습니다.
+`[screens]` 를 켜면 `test-win64` 가 자동화 테스트 뒤 GPU 없이(`-warp`) 게임을 띄워 화면 테스트를 돌립니다. 그림 비교는 엔진 내장 스크린샷 비교가 합니다. 절이 없는 저장소에서는 아무것도 달라지지 않습니다.
 
-촬영 명령은 `{out}` 폴더에 `<장면>.png`(이름은 영문·숫자·`_`·`-`)를 쓰고 스스로 종료해야 하며, 준비가 되지 않으면 그림을 남기지 않아야 합니다. 엔진 종료 코드는 판정에 쓰지 않습니다. WARP 장치 제거(`DEVICE_REMOVED`)로 끊겼거나 로그가 종료 기록 없이 끊긴 때만 같은 시간 제한 안에서 처음부터 다시 찍습니다(모두 5번까지, 여섯 번에 한 번꼴로 나고 대부분 엔진 시작 때). 실패한 로그는 `ue-attempt<번호>.log` 로 남고 결과의 `attempts` 에 시도 횟수가 적힙니다.
+프로젝트 쪽 약속:
+
+- 화면 하나가 자동화 테스트 하나(`<filter><장면>`)이고, 장면 이름은 영문·숫자·`_`·`-` 입니다. 스크린샷 이름도 장면 이름으로 줍니다.
+- 테스트 이름은 `test_filter`(NullRHI 로직 테스트)에 걸리지 않게 하고 `NonNullRHI` 로 등록합니다.
+- 허용 오차·해상도 확인은 테스트 코드가 정합니다.
+- 기준 화면은 엔진이 정하는 `<프로젝트>/Test/Screenshots/<맵 이름>/<장면>/<플랫폼>/<렌더러>/Approved.png`·`.json` 입니다.
+
+판정은 `ue_screens.py check` 가 합니다. 다음이면 실패해 병합되지 않습니다: 리포트 없음, 실행 0건, 기준 장면이 실행되지 않음, 기준 없는 장면, 테스트가 성공이 아님, 비교 결과 없음, `New Screenshot` 경고, 받은 화면과 기준의 크기 차이. Step Summary 에 장면별 이유가 나오고, `Unreal-Screens-Win64` artifact 에 `failed/<장면>/`(이전·이후·차이 그림), `baseline/`(받은 PNG·json, 기준 폴더 구조), 로그, `result.json` 이 올라갑니다.
+
+`ue_screens.py run` 은 리포트 없이 죽은 때만(CPU 렌더러의 장치 제거 `DEVICE_REMOVED`, 종료 기록 없이 끊김) 모두 6번까지 다시 띄웁니다. 비교 실패는 다시 돌리지 않습니다. 전체 상한은 40분(모든 시도 합), 로그가 15분 동안 그대로면 멈춤으로 끊습니다. 횟수와 이유는 요약과 `result.json` 에 남고 실패한 시도의 로그는 `ue-attempt<번호>.log` 입니다.
 
 ```bash
-# 1. 에디터를 빌드한 뒤 빈 폴더에 촬영 (엔진은 .uproject 의 EngineAssociation 으로 찾음)
-uv run --script scripts/ue_screens.py capture --repo ../MyGame --out D:/shots/run1
-# 2. 비교. 결과 JSON 에 장면별 전체 비율과 가장 나쁜 칸의 비율 포함
-uv run --script scripts/ue_screens.py check --repo ../MyGame --shots D:/shots/run1 --report D:/shots/report
-# 3. 의도한 변화만 장면 이름을 적어 교체 (모두 바꾸는 옵션 없음). 없앤 장면은 기준 파일을 직접 삭제
-uv run --script scripts/ue_screens.py accept 01_main 05_devices --repo ../MyGame --shots D:/shots/run1
+# 1. 에디터를 빌드한 뒤 실행 (엔진은 .uproject 의 EngineAssociation 으로 찾음)
+uv run --script scripts/ue_screens.py run --repo ../MyGame --out D:/shots/run1
+# 2. 판정
+uv run --script scripts/ue_screens.py check --repo ../MyGame --out D:/shots/run1 --result D:/shots/result
+# 3. 의도한 변화만 장면 이름을 적어 교체 (모두 바꾸는 옵션 없음). 없앤 장면은 기준 폴더를 직접 삭제
+uv run --script scripts/ue_screens.py accept 01_main 05_devices --repo ../MyGame --from D:/shots/result
 ```
 
-- 채널별 밝기 차가 16을 넘는 화소를 다른 화소로 세고, 전체 비율과 32×32 칸 비율 중 하나라도 한계를 넘으면 바뀐 것으로 봅니다. 촬영한 PNG 도 기준과 같은 JPEG(품질 88)로 바꾼 뒤 비교합니다.
+- CI 결과로 기준을 만들 때는 `gh run download <실행 id> -n Unreal-Screens-Win64 -D <폴더>` 후 `accept ... --from <폴더>` 입니다. CPU 렌더링은 PC 마다 화면이 조금 다를 수 있어 CI 에서 받은 화면을 기준으로 삼는 것이 안전합니다.
+- 옛 형식(`exec`·`baseline`, `filter` 없음)의 `[screens]` 는 설정 읽기·배포·릴리즈 노트는 되지만 PR 의 화면 검사가 실패합니다. 화면 테스트를 추가하는 PR 에서 함께 바꿉니다. `max_*` 키는 더 쓰지 않습니다.
 - 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. PR 은 사본만 쓰고, 갱신은 기본 브랜치 발행 뒤의 별도 실행이 합니다.
 
 ### 셰이더 캐시 갱신
@@ -148,8 +154,8 @@ jobs:
 ```
 
 - 갱신 전에 셰이더 입력의 해시를 비교합니다. 입력은 git 트리의 `*.usf`·`*.ush`·`*.uasset`·`*.umap`·`*.uproject`·`*.uplugin`·모든 `Config/` 폴더 파일, `[screens]` 값, 서브모듈 커밋, 컨테이너 이미지 ID 입니다.
-- 해시가 같고 저장한 지 7일 이내면 빌드·촬영을 생략합니다. 키(`screens-ddc\<저장소>.key.json`)는 캐시 교체에 성공한 뒤에만 쓰고, 판정에 실패하면 갱신합니다.
-- C++ 만 고쳐 새 셰이더 조합이 생기면 최대 7일 동안 PR 촬영이 그 조합을 다시 컴파일합니다(화면 판정은 그대로).
+- 해시가 같고 저장한 지 7일 이내면 빌드·화면 테스트를 생략합니다. 키(`screens-ddc\<저장소>.key.json`)는 캐시 교체에 성공한 뒤에만 쓰고, 판정에 실패하면 갱신합니다.
+- C++ 만 고쳐 새 셰이더 조합이 생기면 최대 7일 동안 PR 의 화면 테스트가 그 조합을 다시 컴파일합니다(화면 판정은 그대로).
 - 갱신이 실패하면 `screens-cache` 실행이 실패로 표시됩니다. 발행 결과는 그대로이고 PR 검사는 옛 캐시로 동작합니다. 바로 다시 돌리려면 `gh workflow run screens-cache.yml` 을 실행합니다.
 
 ## 새 프로젝트 도입
@@ -171,7 +177,7 @@ python3 scripts/ue_init_repo.py \
 - **Release 본문**: 이전 판 태그부터 이번 커밋까지의 squash 커밋 제목 끝 `(#번호)`로 PR 을 찾아 `변경 내용` → `화면 비교` → `포함된 PR` → 이전 판 비교 링크 → `다운로드` 순서로 적습니다. 정식판은 이전 정식판부터 모읍니다.
   - PR 본문의 `## 릴리즈 노트` 절에 `- 추가: …`, `- 개선: …`, `- 수정: …`, `- 제거: …` 형식으로 적은 줄을 분류별로 옮깁니다. 절이 없으면 PR 제목으로 대신합니다(`feat`→추가, `fix`→수정, `perf`·`refactor`→개선, 그 밖은 PR 목록에만). PR 이 30개를 넘으면 제목만 적습니다.
   - PR 본문의 `## 화면 비교` 절은 최근 PR 부터 최대 10쌍을 옮기고, 같은 저장소 `docs/ui/changes/` 이미지 주소의 ref 를 병합 커밋 sha 로 바꿉니다.
-  - `[screens]` 저장소는 두 판 사이에 바뀐 기준 화면의 이전·이후를 `화면 비교` 맨 앞에 자동으로 싣습니다. PR 본문의 `## 화면 비교` 와 합쳐 최대 10개이고, 넘는 장면은 이름만 적습니다.
+  - `[screens]` 저장소는 두 판 사이에 바뀐 기준 화면의 이전·이후를 `화면 비교` 맨 앞에 자동으로 싣습니다. 이전 판의 기준이 옛 JPG 폴더에만 있으면(그 판의 `ue.toml` `baseline`) 그 그림이 이전 화면입니다. PR 본문의 `## 화면 비교` 와 합쳐 최대 10개이고, 넘는 장면은 이름만 적습니다.
   - 호출 저장소 `release.yml` 의 `jobs.release.permissions` 에 `contents: write` 와 `pull-requests: read` 가 필요합니다(`[screens]` 저장소는 `actions: write` 도). 비공개 저장소에서 `pull-requests: read` 가 없으면 PR 제목만 나오며, 조회에 실패해도 다운로드 절은 발행됩니다.
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
 - **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.

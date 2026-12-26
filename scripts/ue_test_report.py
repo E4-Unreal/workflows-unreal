@@ -6,11 +6,64 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+# PR 이 만든 컨테이너 출력을 러너에서 읽으므로 링크·크기 제한
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+MAX_RUN_BYTES = 1024 * 1024
+
+
+def read_output(path: Path, limit: int) -> str:
+    """링크·정션이 아닌 일반 파일을 크기 상한 안에서 읽기. 상위 폴더 링크도 거부."""
+    for entry in (path.parent, path):
+        info = entry.lstat()
+        reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if stat.S_ISLNK(info.st_mode) or reparse:
+            raise ValueError(f"{entry} 읽기 거부: 심볼릭 링크 또는 정션")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path} 읽기 거부: 일반 파일 아님")
+    with path.open("rb") as file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path} 읽기 거부: {limit:,}바이트 초과")
+    return data.decode("utf-8-sig")
+
+
+def _plain(value: object) -> str:
+    """마크다운을 깨지 않는 한 줄 문자열."""
+    return " ".join(str(value).replace("`", "'").split())[:200]
+
+
+def format_workers(run_path: Path) -> str:
+    """ue_run_tests.py 의 run.json 한 줄 요약. 파일이 없으면 빈 문자열."""
+    try:
+        data = json.loads(read_output(run_path, MAX_RUN_BYTES))
+        counts = ", ".join(
+            f"{_plain(name)} {int(count)}"
+            for name, count in data.get("tests_per_worker", {}).items()
+        )
+        line = (
+            f"- 워커: 시작 {int(data['launched'])}, 참여 {int(data.get('joined', 0))}, "
+            f"다시 시작 {int(data.get('restarts', 0))}, "
+            f"준비 {float(data.get('startup_seconds', 0)):.0f}초, "
+            f"실행 {float(data.get('run_seconds', 0)):.0f}초"
+        )
+        if counts:
+            line += f" (`{counts}`)"
+        lines = [
+            line,
+            *(f"- 실행 실패: `{_plain(item)}`" for item in data.get("problems", [])[:10]),
+        ]
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return f"\n- 워커 요약 읽기 실패: `{_plain(exc)}`\n"
+    return "\n" + "\n".join(lines) + "\n"
 
 
 def _utf8_streams() -> None:
@@ -58,7 +111,7 @@ def convert_report(
     if not index_path.is_file():
         raise FileNotFoundError(f"테스트 리포트 조회 실패: {index_path} 없음")
 
-    data = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    data = json.loads(read_output(index_path, MAX_INDEX_BYTES))
     tests = data.get("tests") or data.get("Tests") or []
     if not tests:
         raise ValueError("테스트 결과 검증 실패: 실행된 테스트 0건 (필터 또는 테스트 등록 확인 필요)")
@@ -210,11 +263,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             with args.summary.open("a", encoding="utf-8") as fh:
                 fh.write(f"{title}\n\n- 오류: `{exc}`\n")
+                fh.write(format_workers(args.index.with_name("run.json")))
         return 1
 
     if args.summary is not None:
         with args.summary.open("a", encoding="utf-8") as fh:
             fh.write(format_summary(summary, args.platform))
+            fh.write(format_workers(args.index.with_name("run.json")))
 
     print(json.dumps(summary, ensure_ascii=False))
     if not summary["ok"]:

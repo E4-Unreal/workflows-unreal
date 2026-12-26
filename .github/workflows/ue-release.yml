@@ -655,14 +655,17 @@ jobs:
           Write-Host "=== 1. Win64 에디터 빌드 · NullRHI 자동화 테스트 ==="
           $runTests = $cfg.release_run_tests -and $env:PROOF_HIT -ne "true"
           $runTestsCmd = if ($runTests) {
-            "`$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoSound -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
+            "`$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\ue-scripts\ue_run_tests.ps1'; exit `$LASTEXITCODE"
           } else {
             "Write-Host '자동화 테스트 건너뜀 (PR 통과 기록 있음 또는 release.run_tests=false)'; exit 0"
           }
           $testArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-test", "-v", "${work}:C:\workspace") + $ddcArgs + @(
+            "-v", "$env:GITHUB_WORKSPACE\.ue-workflows\scripts:C:\ue-scripts:ro",
+            "-e", "UE_TEST_PROJECT=C:\workspace\$uprojectWin", "-e", "UE_TEST_FILTER=$testFilter",
+            "-e", "UE_TEST_RESULTS=C:\workspace\TestResults",
             "-w", "C:\workspace",
             $env:IMAGE,
-            "powershell", "-NoProfile", "-Command",
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
             "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $runTestsCmd"
           )
           docker rm -f "$env:CONTAINER_BASE-test" *> $null

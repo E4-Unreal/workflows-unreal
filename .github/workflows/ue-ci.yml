@@ -583,7 +583,8 @@ jobs:
           if ($cfg.screens.map) {
             Remove-Item $shotsLog -ErrorAction SilentlyContinue
             $script = Join-Path $env:GITHUB_WORKSPACE ".ue-workflows\scripts\ue_screens_run.ps1"
-            $inner = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { & '$script' -WaitFor '$built' *> '$shotsLog'; exit `$LASTEXITCODE } catch { `$_ | Out-File -Append '$shotsLog'; exit 1 }"
+            $quoted = $script, $built, $shotsLog | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
+            $inner = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { & $($quoted[0]) -WaitFor $($quoted[1]) *> $($quoted[2]); exit `$LASTEXITCODE } catch { `$_ | Out-File -Append $($quoted[2]); exit 1 }"
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
             $shots = Start-Process (Get-Process -Id $PID).Path -ArgumentList "-NoProfile", "-NonInteractive", "-EncodedCommand", $encoded -WindowStyle Hidden -PassThru
             $null = $shots.Handle # 없으면 종료 코드를 읽지 못함
@@ -599,7 +600,8 @@ jobs:
               $passed = $code -eq 0
               if ($passed -and $cfg.ci_run_tests) {
                 $index = Join-Path $resultsDir "index.json"
-                $tests = @(if (Test-Path $index) { (Get-Content $index -Raw -Encoding utf8 | ConvertFrom-Json).tests })
+                # 없거나 깨진 리포트도 실패. 원인 보고는 다음 report 단계
+                $tests = @(try { (Get-Content $index -Raw -Encoding utf8 | ConvertFrom-Json).tests } catch { })
                 $passed = $tests.Count -gt 0 -and @($tests | Where-Object { $_.state -ne 'Success' }).Count -eq 0
               }
               if (-not $passed) {

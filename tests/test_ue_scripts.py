@@ -2638,8 +2638,10 @@ if ($name -like '*-test') {
   Start-Sleep -Seconds 3
   New-Item -ItemType File -Force -Path (Join-Path $mount '.ue-ci-home\built') | Out-Null
   $state = if ($env:FAKE_MODE -eq 'test-fail') { 'Fail' } else { 'Success' }
-  Set-Content (Join-Path $mount 'TestResults\index.json') "{""tests"":[{""state"":""$state""}]}" -Encoding utf8
-  if ($env:FAKE_MODE -eq 'test-fail') {
+  $report = "{""tests"":[{""state"":""$state""}]}"
+  if ($env:FAKE_MODE -eq 'bad-report') { $report = '{"tests":' }
+  Set-Content (Join-Path $mount 'TestResults\index.json') $report -Encoding utf8
+  if ($env:FAKE_MODE -in 'test-fail', 'bad-report') {
     foreach ($i in 1..150) {
       if (Select-String -Path $env:FAKE_LOG -Pattern '-screens","-v' -Quiet) { break }
       Start-Sleep -Milliseconds 200
@@ -2649,7 +2651,7 @@ if ($name -like '*-test') {
 }
 if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'app\.ue-ci-home\built'))) { exit 99 }
 Write-Host 'FAKE capture'
-if ($env:FAKE_MODE -eq 'test-fail') { Start-Sleep -Seconds 120 }
+if ($env:FAKE_MODE -in 'test-fail', 'bad-report') { Start-Sleep -Seconds 120 }
 exit [int]$env:FAKE_SHOT_CODE
 """
 FAKE_UV = """
@@ -2791,8 +2793,9 @@ def test_ue_ci_win64_build_failure_starts_no_capture(tmp_path: Path) -> None:
 
 
 @needs_pwsh
-def test_ue_ci_win64_test_failure_stops_capture(tmp_path: Path) -> None:
-    done, calls, output = _win64_step(tmp_path, mode="test-fail")
+@pytest.mark.parametrize("mode", ["test-fail", "bad-report"])
+def test_ue_ci_win64_test_failure_stops_capture(tmp_path: Path, mode: str) -> None:
+    done, calls, output = _win64_step(tmp_path, mode=mode)
     assert done.returncode == 0, done.stdout + done.stderr  # 판정은 다음 report 단계
     assert output == {}
     assert ["rm", "-f", "ue-1-1-screens"] in calls[calls.index(_runs(calls, "-screens")[0]) :]

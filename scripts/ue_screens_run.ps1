@@ -32,7 +32,8 @@ $name = "$env:CONTAINER_BASE-screens"
 if ($WaitFor) {
   $waiting = [Diagnostics.Stopwatch]::StartNew()
   while (-not (Test-Path $WaitFor)) {
-    if ($waiting.Elapsed.TotalMinutes -ge 60) { Write-Host "STOP build marker timeout"; exit 1 }
+    # 상한은 test-win64 job 제한과 같음. 빌드 실패·취소 때는 호출부가 이 프로세스를 끝냄
+    if ($waiting.Elapsed.TotalMinutes -ge 150) { Write-Host "STOP build marker timeout"; exit 1 }
     Start-Sleep -Seconds 1
   }
   $copying = [Diagnostics.Stopwatch]::StartNew()
@@ -45,7 +46,7 @@ if ($WaitFor) {
   if (Test-Path (Join-Path $work $assets)) {
     robocopy (Join-Path $work $assets) (Join-Path $copy $assets) /E /XJ /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
     # 테스트 엔진이 쓰는 중이면 캐시 없이 시작
-    if ($LASTEXITCODE -ge 8) { Remove-Item -Recurse -Force (Join-Path $copy $assets) }
+    if ($LASTEXITCODE -ge 8) { Remove-Item -Recurse -Force (Join-Path $copy $assets) -ErrorAction SilentlyContinue }
   }
   $bytes = (Get-ChildItem $copy -Recurse -File -Force | Measure-Object Length -Sum).Sum
   $drive = (Get-Item $copy).PSDrive

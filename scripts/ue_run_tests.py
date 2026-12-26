@@ -248,6 +248,9 @@ def editor_args(settings: Settings, name: str, session: str, port: int) -> list[
             "-TestExit=Automation Test Queue Empty",
             f"-ReportExportPath={settings.results}",
         ]
+        if settings.workers > 1:
+            # 다른 워커의 로그를 되풀이 출력해, 컨트롤러에서 도는 테스트가 자기 오류로 셈
+            args.append("-LogCmds=LogAutomationController off")
     return args
 
 
@@ -347,18 +350,24 @@ class Cluster:
             sleep(self.settings.poll)
         self.startup_seconds = time.monotonic() - self.started
 
+    def _log_bytes(self) -> int:
+        """모든 프로세스 로그 크기의 합. 어느 워커든 진행 중이면 커짐."""
+        logs = (log_path(self.settings, name) for name in self.processes)
+        return sum(log.stat().st_size for log in logs if log.is_file())
+
     def run_controller(self) -> int:
         """컨트롤러를 띄워 끝날 때까지 감시하고 종료 코드 반환. 로그는 표준 출력으로 전달."""
         self.launch(CONTROLLER)
         launched = last_growth = time.monotonic()
-        offset = 0
+        offset = written = 0
         log = log_path(self.settings, CONTROLLER)
         try:
             while True:
                 code = self.processes[CONTROLLER].poll()
-                grown = _echo(log, offset)
-                if grown != offset:
-                    offset, last_growth = grown, time.monotonic()
+                offset = _echo(log, offset)
+                size = self._log_bytes()
+                if size != written:
+                    written, last_growth = size, time.monotonic()
                 dead = [
                     f"{name}(코드 {process.returncode})"
                     for name, process in self.processes.items()
@@ -371,7 +380,7 @@ class Cluster:
                 self._check_time()
                 if time.monotonic() - last_growth > self.settings.stall_timeout:
                     raise RunError(
-                        f"멈춤: 컨트롤러 로그가 {self.settings.stall_timeout:.0f}초 동안 그대로"
+                        f"멈춤: 모든 로그가 {self.settings.stall_timeout:.0f}초 동안 그대로"
                     )
                 sleep(self.settings.poll)
         finally:
@@ -530,7 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--stall-timeout",
         type=float,
         default=Settings.stall_timeout,
-        help="컨트롤러 로그가 그대로면 멈춤으로 보는 시간(초)",
+        help="모든 로그가 그대로면 멈춤으로 보는 시간(초)",
     )
     return parser
 

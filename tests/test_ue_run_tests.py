@@ -72,6 +72,9 @@ def test_editor_args_controller_and_worker(tmp_path: Path) -> None:
     assert "-ExecCmds=Automation RunTests Game.; Quit" in controller
     assert f"-ReportExportPath={settings.results}" in controller
     assert not [arg for arg in worker if arg.startswith(("-ExecCmds", "-ReportExportPath"))]
+    # 컨트롤러가 되풀이한 다른 워커의 로그를 그 자리의 테스트가 자기 오류로 세지 않게 함
+    assert "-LogCmds=LogAutomationController off" in controller
+    assert not [arg for arg in worker if arg.startswith("-LogCmds")]
     assert f"-UserDir={settings.work / 'worker1'}" in worker
     assert f"-abslog={settings.results / 'logs' / 'worker1.log'}" in worker
 
@@ -364,3 +367,14 @@ def test_workflow_runs_shared_runner_with_read_only_scripts(name: str) -> None:
     for variable in ("UE_TEST_PROJECT=", "UE_TEST_FILTER=", "UE_TEST_RESULTS="):
         assert variable in text
     assert r"Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin'" not in text
+
+
+def test_stall_watch_counts_worker_logs(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, workers=2)
+    cluster = ue_run_tests.Cluster(settings)
+    cluster.processes = {"worker1": None, "controller": None}
+    log = ue_run_tests.log_path(settings, "worker1")
+    log.parent.mkdir(parents=True)
+    assert cluster._log_bytes() == 0
+    log.write_bytes(b"12345")
+    assert cluster._log_bytes() == 5

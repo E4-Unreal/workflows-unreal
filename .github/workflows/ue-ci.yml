@@ -410,6 +410,10 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
+      - name: uv 준비
+        shell: pwsh
+        run: ./.ue-workflows/scripts/ue_setup_uv.ps1
+
       - name: git-lfs 준비
         if: ${{ fromJSON(needs.plan.outputs.config).lfs }}
         shell: pwsh
@@ -558,15 +562,18 @@ jobs:
           $editorTarget = "$($cfg.project_name)Editor"
           $testFilter = $cfg.test_filter
           $runTestsCmd = if ($cfg.ci_run_tests) {
-            "`$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe' 'C:\workspace\$uprojectWin' -ExecCmds='Automation RunTests $testFilter; Quit' -TestExit='Automation Test Queue Empty' -unattended -NullRHI -NoSound -NoUI -nosplash -nopause -stdout -ReportExportPath='C:\workspace\TestResults'; exit `$LASTEXITCODE"
+            "`$mp='C:\UnrealEngine\Engine\Plugins\Runtime\WindowsMoviePlayer\WindowsMoviePlayer.uplugin'; if (Test-Path `$mp) { `$j=Get-Content `$mp -Raw | ConvertFrom-Json; `$j.EnabledByDefault=`$false; `$j | ConvertTo-Json -Depth 10 | Set-Content `$mp -Encoding ascii }; & 'C:\ue-scripts\ue_run_tests.ps1'; exit `$LASTEXITCODE"
           } else {
             "Write-Host 'ci.run_tests=false: 자동화 테스트 건너뜀'; exit 0"
           }
           $copyBcCmd = "`$bcDir = Join-Path `$env:APPDATA 'Unreal Engine\UnrealBuildTool'; New-Item -ItemType Directory -Force -Path `$bcDir | Out-Null; Copy-Item 'C:\workspace\.ue-ci-home\BuildConfiguration.xml' (Join-Path `$bcDir 'BuildConfiguration.xml') -Force"
           $dockerArgs = @("run", "--rm", "--name", "$env:CONTAINER_BASE-test", "-v", "${work}:C:\workspace") + $ddcMount + $ddcEnv + @(
+            "-v", "$env:GITHUB_WORKSPACE\.ue-workflows\scripts:C:\ue-scripts:ro",
+            "-e", "UE_TEST_PROJECT=C:\workspace\$uprojectWin", "-e", "UE_TEST_FILTER=$testFilter",
+            "-e", "UE_TEST_RESULTS=C:\workspace\TestResults",
             "-w", "C:\workspace",
             $env:IMAGE,
-            "powershell", "-NoProfile", "-Command",
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
             "$copyBcCmd; & 'C:\UnrealEngine\Engine\Build\BatchFiles\Build.bat' '$editorTarget' Win64 Development -Project='C:\workspace\$uprojectWin' -WaitMutex -NoUBA; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $runTestsCmd"
           )
           docker rm -f "$env:CONTAINER_BASE-test" *> $null
@@ -622,7 +629,7 @@ jobs:
           path: app/TestResults/
           if-no-files-found: ignore
 
-      - name: 기준 화면 촬영 (CPU 렌더링)
+      - name: 화면 테스트 (CPU 렌더링)
         id: screens
         if: ${{ fromJSON(needs.plan.outputs.config).screens.map != '' }}
         timeout-minutes: 60
@@ -635,13 +642,9 @@ jobs:
           SCREENS_DIR: ${{ runner.temp }}\ue-screens
         run: |
           & .ue-workflows/scripts/ue_screens_run.ps1
-          if ($LASTEXITCODE -eq 22) {
-            Write-Host "::warning title=ue_screens::촬영 시간 초과, 남은 화면으로 판정"
-            exit 0
-          }
           exit $LASTEXITCODE
 
-      - name: 기준 화면 비교
+      - name: 화면 테스트 판정
         if: ${{ !cancelled() && steps.screens.outcome != 'skipped' }}
         timeout-minutes: 10
         shell: pwsh
@@ -652,16 +655,16 @@ jobs:
           uv run --script .ue-workflows/scripts/ue_screens.py check `
             --repo app `
             --config-env CONFIG_JSON `
-            --shots "$env:SCREENS_DIR\out" `
-            --report "$env:SCREENS_DIR\report" `
+            --out "$env:SCREENS_DIR\out" `
+            --result "$env:SCREENS_DIR\result" `
             --summary $env:GITHUB_STEP_SUMMARY
 
-      - name: 기준 화면 비교 결과 업로드
+      - name: 화면 판정 결과 업로드
         if: ${{ !cancelled() && steps.screens.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: Unreal-Screens-Win64
-          path: ${{ runner.temp }}/ue-screens/report/
+          path: ${{ runner.temp }}/ue-screens/result/
           if-no-files-found: ignore
 
       - name: 촬영 컨테이너·캐시 사본 정리

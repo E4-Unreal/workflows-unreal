@@ -28,7 +28,7 @@ sequenceDiagram
   Test->>Test: 컴파일·NullRHI 테스트
     Test->>Proof: 통과 키 저장
   opt [screens] 설정 (win64)
-    Test->>Test: 화면 촬영·기준 화면 비교
+    Test->>Test: 화면 테스트(엔진 비교)·결과 판정
   end
   Test-->>PR: JUnit 리포트·요약
   PR->>Merge: App 토큰 squash 병합

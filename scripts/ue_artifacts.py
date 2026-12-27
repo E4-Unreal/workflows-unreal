@@ -32,20 +32,36 @@ def _utf8_streams() -> None:
         sys.stderr.reconfigure(encoding="utf-8")
 
 
-def _make_s3_client(endpoint: str) -> Any:
+def _first_env(names: tuple[str, ...]) -> str:
+    return next((value for name in names if (value := os.environ.get(name))), "")
+
+
+def _make_s3_client(
+    endpoint: str,
+    *,
+    access_envs: tuple[str, ...] = ("ARTIFACTS_ACCESS_KEY", "AWS_ACCESS_KEY_ID"),
+    secret_envs: tuple[str, ...] = ("ARTIFACTS_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"),
+    connect_timeout: int = 30,
+    read_timeout: int = 300,
+    max_attempts: int = 3,
+) -> Any:
+    """S3 클라이언트 생성. 키는 환경 변수 이름으로만 받음 (ue_screens_cache.py 공용)."""
     import boto3
     from botocore.config import Config
 
-    access_key = os.environ.get("ARTIFACTS_ACCESS_KEY") or os.environ.get("AWS_ACCESS_KEY_ID")
-    secret_key = os.environ.get("ARTIFACTS_SECRET_KEY") or os.environ.get("AWS_SECRET_ACCESS_KEY")
+    access_key, secret_key = _first_env(access_envs), _first_env(secret_envs)
     if not access_key or not secret_key:
-        raise ValueError("S3 인증 실패: ARTIFACTS_ACCESS_KEY/ARTIFACTS_SECRET_KEY 누락")
+        raise ValueError(f"S3 인증 실패: {access_envs[0]}/{secret_envs[0]} 누락")
     return boto3.client(
         "s3",
         endpoint_url=endpoint,
         aws_access_key_id=access_key,
         aws_secret_access_key=secret_key,
-        config=Config(connect_timeout=30, read_timeout=300, retries={"max_attempts": 3}),
+        config=Config(
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            retries={"max_attempts": max_attempts},
+        ),
     )
 
 

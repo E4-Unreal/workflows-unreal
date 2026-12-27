@@ -18,7 +18,16 @@ REQUIRED_SECRETS = [
     "ARTIFACTS_ACCESS_KEY",
     "ARTIFACTS_SECRET_KEY",
 ]
-OPTIONAL_SECRETS = ["DIST_APP_ID", "DIST_APP_PRIVATE_KEY", "SUBMODULES_TOKEN"]
+OPTIONAL_SECRETS = [
+    "DIST_APP_ID",
+    "DIST_APP_PRIVATE_KEY",
+    "SUBMODULES_TOKEN",
+    # 공유 화면 캐시: READ 는 pr.yml, WRITE 는 screens-cache.yml
+    "UE_CACHE_READ_ACCESS_KEY",
+    "UE_CACHE_READ_SECRET_KEY",
+    "UE_CACHE_WRITE_ACCESS_KEY",
+    "UE_CACHE_WRITE_SECRET_KEY",
+]
 
 PR_YML = """name: pr
 
@@ -74,6 +83,7 @@ jobs:
       run_windows_test: ${{ github.event_name == 'workflow_dispatch' && inputs.run_windows_test }}
       clean_cache: ${{ github.event_name == 'workflow_dispatch' && inputs.clean_cache }}
       registry: ${{ vars.UE_REGISTRY }}
+      artifacts_endpoint: ${{ vars.ARTIFACTS_ENDPOINT }}
       workflows_ref: v1
     secrets:
       UE_REGISTRY_USER: ${{ secrets.UE_REGISTRY_USER }}
@@ -81,6 +91,8 @@ jobs:
       DIST_APP_ID: ${{ secrets.DIST_APP_ID }}
       DIST_APP_PRIVATE_KEY: ${{ secrets.DIST_APP_PRIVATE_KEY }}
       SUBMODULES_TOKEN: ${{ secrets.SUBMODULES_TOKEN }}
+      UE_CACHE_ACCESS_KEY: ${{ secrets.UE_CACHE_READ_ACCESS_KEY }}
+      UE_CACHE_SECRET_KEY: ${{ secrets.UE_CACHE_READ_SECRET_KEY }}
 """
 
 RELEASE_YML = """name: release

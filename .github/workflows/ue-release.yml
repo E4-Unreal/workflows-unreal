@@ -1389,6 +1389,37 @@ jobs:
               | sudo tar -xz --strip-components=2 -C /usr/local/bin gh_2.67.0_linux_amd64/bin/gh
           fi
 
+      # 태그 생성 전 확인: 태그만 남으면 같은 판의 재실행이 막힘
+      - name: 업로드 파일 확인
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
+          LIN_FILE: ${{ needs.build-test-package-linux.outputs.filename }}
+          WIN_FILE: ${{ needs.build-test-package-win64.outputs.filename }}
+          LIN_SRV_FILE: ${{ needs.build-package-linux-server.outputs.filename }}
+          WIN_SRV_FILE: ${{ needs.build-package-win64-server.outputs.filename }}
+          ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
+          ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          # 실패한 작업만 다시 돌리면 앞서 올린 파일이 이미 정리됐을 수 있음
+          FILE_ARGS=()
+          for FILE in "$WIN_FILE" "$LIN_FILE" "$LIN_SRV_FILE" "$WIN_SRV_FILE"; do
+            if [ -n "$FILE" ]; then FILE_ARGS+=(--file "$FILE"); fi
+          done
+          uv run --script .ue-workflows/scripts/ue_artifacts.py check \
+            --repo-name "$REPO_NAME" \
+            --label "$TAG" \
+            --endpoint "$ENDPOINT" \
+            --bucket "$BUCKET" \
+            "${FILE_ARGS[@]}"
+
       - name: 정식판 주석 태그 생성
         if: ${{ needs.plan.outputs.create_tag == 'true' }}
         env:
@@ -1447,22 +1478,6 @@ jobs:
             echo "${WIN_SRV_SHA}  ${WIN_SRV_FILE}" >> "$SUMS"
           fi
 
-          if ! command -v uv >/dev/null 2>&1; then
-            curl -LsSf https://astral.sh/uv/install.sh | sh
-            export PATH="$HOME/.local/bin:$PATH"
-          fi
-          # 실패한 작업만 다시 돌리면 앞서 올린 파일이 이미 정리됐을 수 있음
-          FILE_ARGS=()
-          for FILE in "$WIN_FILE" "$LIN_FILE" "$LIN_SRV_FILE" "$WIN_SRV_FILE"; do
-            if [ -n "$FILE" ]; then FILE_ARGS+=(--file "$FILE"); fi
-          done
-          uv run --script .ue-workflows/scripts/ue_artifacts.py check \
-            --repo-name "$REPO_NAME" \
-            --label "$TAG" \
-            --endpoint "$ENDPOINT" \
-            --bucket "$BUCKET" \
-            "${FILE_ARGS[@]}"
-
           CONSOLE_ARGS=()
           if [ -n "$CONSOLE_URL" ]; then
             CONSOLE_ARGS=(--console-url "$CONSOLE_URL" --bucket "$BUCKET" --key-prefix "${REPO_NAME}/${TAG}")
@@ -1501,6 +1516,10 @@ jobs:
           fi
 
           if [ "$MODE" = "dev" ]; then
+            if ! command -v uv >/dev/null 2>&1; then
+              curl -LsSf https://astral.sh/uv/install.sh | sh
+              export PATH="$HOME/.local/bin:$PATH"
+            fi
             uv run --script .ue-workflows/scripts/ue_artifacts.py prune \
               --repo "$REPO" \
               --repo-name "$REPO_NAME" \

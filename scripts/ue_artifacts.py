@@ -150,9 +150,10 @@ def select_orphan_folders(
     released = {_version_label(str(rel.get("tagName", ""))) for rel in releases}
     folders: dict[str, list[dict[str, Any]]] = {}
     for obj in objects:
-        folder, slash, _ = str(obj["Key"]).removeprefix(f"{repo_name}/").partition("/")
+        repo, _, path = str(obj["Key"]).partition("/")
+        folder, slash, _ = path.partition("/")
         # 정식판과 모르는 이름은 정렬 키 없음
-        if slash and parse_dev_sort_key(folder) and _version_label(folder) not in released:
+        if repo == repo_name and slash and parse_dev_sort_key(folder) and _version_label(folder) not in released:
             folders.setdefault(folder, []).append(obj)
 
     recent = [

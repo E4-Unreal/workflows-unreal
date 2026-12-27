@@ -494,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--console-url",
+        type=str.strip,
         default="",
         help="MinIO 콘솔 주소. 있으면 URL 대신 콘솔 링크 사용 (--bucket·--key-prefix 필요)",
     )

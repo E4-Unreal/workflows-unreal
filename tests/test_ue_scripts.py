@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -736,7 +737,7 @@ CONSOLE_KEY = "prefix=game%2Fv0.1.0.dev2-gbbbbbbb%2F"
 CONSOLE_API = "https://console.example/api/v1/buckets/unreal/objects/download?" + CONSOLE_KEY
 
 
-@pytest.mark.parametrize("console", ["https://console.example", "https://console.example/"])
+@pytest.mark.parametrize("console", ["https://console.example", " https://console.example/\n"])
 def test_ue_release_notes_console_links(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, console: str
 ) -> None:
@@ -787,14 +788,15 @@ def _bash() -> str:
 
 
 def _publish(tmp_path: Path, *, mode: str = "dev", check_code: int = 0, **env: str) -> Any:
-    """발행 단계의 셸을 그대로 실행. gh·uv 는 호출만 기록하고 본문 스크립트는 실물."""
+    """파일 확인·발행 단계의 셸을 그대로 실행. gh·uv 는 호출만 기록하고 본문 스크립트는 실물."""
     workflow = SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml"
-    step = workflow.read_text(encoding="utf-8").split(
-        "      - name: GitHub Release 발행 및 개발판 자동 정리\n"
-    )[1]
-    block = re.search(r"        run: \|\n((?: {10}.*\n|\n)+)", step)
-    assert block
-    script = re.sub(r"^ {10}", "", block[1], flags=re.MULTILINE)
+    steps = workflow.read_text(encoding="utf-8").split("\n  publish:\n")[1].split("      - name: ")
+    script = ""
+    for name in ("업로드 파일 확인", "GitHub Release 발행 및 개발판 자동 정리"):
+        step = next(step for step in steps if step.startswith(f"{name}\n"))
+        block = re.search(r"        run: \|\n((?: {10}.*\n|\n)+)", step)
+        assert block
+        script += re.sub(r"^ {10}", "", block[1], flags=re.MULTILINE)
     assert "${{" not in script
 
     tools = tmp_path / "tools"
@@ -802,7 +804,7 @@ def _publish(tmp_path: Path, *, mode: str = "dev", check_code: int = 0, **env: s
     shutil.copytree(SCRIPTS_DIR, tmp_path / ".ue-workflows/scripts")
     shims = {
         "python3": f'exec "{Path(sys.executable).as_posix()}" "$@"',
-        "uv": 'echo "uv $*" >> calls.txt\n'
+        "uv": '(printf "uv "; printf "%q " "$@"; echo) >> calls.txt\n'
         f'case "$*" in *"ue_artifacts.py check"*) exit {check_code};; esac',
         "gh": 'echo "gh $*" >> calls.txt\n'
         'case "$1 $2" in "release view"|"api "*) exit 1;; esac\n'
@@ -873,8 +875,25 @@ def test_ue_release_publish_step_links(tmp_path: Path, console: str) -> None:
         "gh release upload",
         "uv run --script",
     ]
-    assert "ue_artifacts.py check" in calls[0]
-    assert "ue_artifacts.py prune" in calls[-1]
+    check, prune = (
+        ue_artifacts.build_parser().parse_args(shlex.split(call)[4:])
+        for call in (calls[0], calls[-1])
+    )
+    assert (check.command, check.repo_name, check.label) == ("check", "game", TAG)
+    assert sorted(check.file) == [
+        "Game-Linux.tar.gz",
+        "Game-Win64.zip",
+        "GameServer-Linux.tar.gz",
+        "GameServer-Win64.zip",
+    ]
+    assert (prune.command, prune.repo, prune.repo_name) == ("prune", NOTES_REPO, "game")
+    assert (prune.bucket, prune.keep, prune.dry_run) == ("unreal", 5, False)
+
+
+def test_ue_release_publish_checks_uploads_before_tagging() -> None:
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
+    names = re.findall(r"      - name: (.+)", text.split("\n  publish:\n")[1])
+    assert names.index("업로드 파일 확인") < names.index("정식판 주석 태그 생성")
 
 
 def test_ue_release_publish_step_skips_absent_targets(tmp_path: Path) -> None:
@@ -1468,6 +1487,7 @@ def test_ue_artifacts_prune_removes_only_orphan_dev_folders() -> None:
         "repo/v0.3.0.dev1/no-sha.zip",
         "repo/loose.zip",
         "repo-2/v0.3.0.dev1-g1111111/other-repo.zip",
+        "v0.3.0.dev1-g1111111/no-repo.zip",
     ]
     orphans = [
         "repo/0.3.0.dev2-g2222222/linux.tar.gz",

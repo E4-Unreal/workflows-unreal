@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 REQUIRED_VARIABLES = ["UE_REGISTRY", "ARTIFACTS_ENDPOINT"]
+OPTIONAL_VARIABLES = ["ARTIFACTS_CONSOLE_URL"]  # 비공개 버킷이면 릴리스 링크에 필요
 REQUIRED_SECRETS = [
     "UE_REGISTRY_USER",
     "UE_REGISTRY_TOKEN",
@@ -131,6 +132,7 @@ jobs:
       clean_cache: ${{ github.event_name == 'workflow_dispatch' && inputs.clean_cache }}
       registry: ${{ vars.UE_REGISTRY }}
       artifacts_endpoint: ${{ vars.ARTIFACTS_ENDPOINT }}
+      artifacts_console_url: ${{ vars.ARTIFACTS_CONSOLE_URL }}
       workflows_ref: v1
     secrets:
       UE_REGISTRY_USER: ${{ secrets.UE_REGISTRY_USER }}
@@ -351,6 +353,7 @@ def init_repo(
         "dry_run": dry_run,
         "created": list(files.keys()),
         "required_variables": list(REQUIRED_VARIABLES),
+        "optional_variables": list(OPTIONAL_VARIABLES),
         "required_secrets": list(REQUIRED_SECRETS),
         "optional_secrets": list(OPTIONAL_SECRETS),
     }

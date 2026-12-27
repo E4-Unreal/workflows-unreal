@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["boto3>=1.35"]
 # ///
-"""UE 패키징 아티팩트 S3(MinIO) 멀티파트 업로드·승격·개발판 정리 CLI."""
+"""UE 패키징 아티팩트 S3(MinIO) 멀티파트 업로드·확인·승격·개발판 정리 CLI."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,12 @@ RELEASE_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 MULTIPART_THRESHOLD = 64 * 1024 * 1024
 MULTIPART_CHUNKSIZE = 64 * 1024 * 1024
 MAX_CONCURRENCY = 4
+
+# 진행 중인 발행과 실패한 작업 재실행 보호 (빌드 job 상한 3시간)
+ORPHAN_MIN_AGE = timedelta(hours=24)
+RELEASE_FIELDS = (
+    ".[] | {tagName: .tag_name, isPrerelease: .prerelease, createdAt: .created_at} | tojson"
+)
 
 
 def _utf8_streams() -> None:
@@ -105,6 +112,11 @@ def strip_dev_prefix(tag: str) -> str:
     return tag[4:] if tag.startswith("dev-") else tag
 
 
+def _version_label(tag: str) -> str:
+    """태그와 S3 폴더 대조용 이름. 옛 표기는 dev-·v 유무가 서로 다름."""
+    return strip_dev_prefix(tag).removeprefix("v")
+
+
 def select_prune_targets(releases: list[dict[str, Any]], keep: int) -> list[dict[str, Any]]:
     """최신 keep개 초과 개발판 삭제 후보 선정 (숫자 튜플 내림차순)."""
     candidates: list[tuple[tuple[int, int, int, int, str], dict[str, Any]]] = []
@@ -126,6 +138,47 @@ def _list_prefix_objects(s3: Any, bucket: str, prefix: str) -> list[dict[str, An
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         objects.extend(page.get("Contents", []))
     return objects
+
+
+def select_orphan_folders(
+    objects: list[dict[str, Any]],
+    repo_name: str,
+    releases: list[dict[str, Any]],
+    now: datetime,
+) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
+    """릴리스 없는 개발판 폴더를 (삭제 대상 폴더별 객체, 최근이라 유지할 폴더)로 구분."""
+    released = {_version_label(str(rel.get("tagName", ""))) for rel in releases}
+    folders: dict[str, list[dict[str, Any]]] = {}
+    for obj in objects:
+        folder, slash, _ = str(obj["Key"]).removeprefix(f"{repo_name}/").partition("/")
+        # 정식판과 모르는 이름은 정렬 키 없음
+        if slash and parse_dev_sort_key(folder) and _version_label(folder) not in released:
+            folders.setdefault(folder, []).append(obj)
+
+    recent = [
+        folder
+        for folder, objs in folders.items()
+        if any(
+            (modified := obj.get("LastModified")) is None or now - modified < ORPHAN_MIN_AGE
+            for obj in objs
+        )
+    ]
+    return (
+        {folder: objs for folder, objs in sorted(folders.items()) if folder not in recent},
+        sorted(recent),
+    )
+
+
+def _delete_objects(s3: Any, bucket: str, objects: list[dict[str, Any]]) -> None:
+    for start in range(0, len(objects), 1000):
+        batch = [{"Key": obj["Key"]} for obj in objects[start : start + 1000]]
+        response = s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
+        if errors := response.get("Errors"):
+            first = errors[0]
+            raise OSError(
+                f"S3 객체 삭제 실패: {len(errors)}개 거부, "
+                f"첫 오류 {first.get('Key')} {first.get('Code')}"
+            )
 
 
 def _run_gh(args: list[str]) -> str:
@@ -172,6 +225,20 @@ def cmd_upload(args: argparse.Namespace, s3: Any | None = None) -> dict[str, Any
             fh.write(f"sha256={digest}\n")
             fh.write(f"size_bytes={size_bytes}\n")
     return result
+
+
+def cmd_check(args: argparse.Namespace, s3: Any | None = None) -> dict[str, Any]:
+    """발행할 파일이 모두 저장소에 있는지 확인."""
+    client = s3 or _make_s3_client(args.endpoint)
+    prefix = f"{args.repo_name}/{args.label}/"
+    stored = {str(obj["Key"]) for obj in _list_prefix_objects(client, args.bucket, prefix)}
+    missing = [name for name in args.file if f"{prefix}{name}" not in stored]
+    if missing:
+        raise FileNotFoundError(
+            f"업로드 파일 확인 실패: s3://{args.bucket}/{prefix} 에 {', '.join(missing)} 없음. "
+            "정리된 개발판이면 실패한 작업만 재실행하지 말고 전체 작업 재실행 필요"
+        )
+    return {"ok": True, "label": args.label, "files": list(args.file)}
 
 
 def _parse_release_sha256_map(body: str) -> dict[str, str]:
@@ -392,24 +459,28 @@ def cmd_prune(
     args: argparse.Namespace,
     s3: Any | None = None,
     gh_runner: Any = _run_gh,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """최신 keep개 초과 개발판 Release·태그·S3 객체 정리."""
+    """최신 keep개 초과 개발판 Release·태그·S3 객체와 릴리스 없는 개발판 폴더 정리."""
     if args.keep <= 0:
         raise ValueError(f"keep 검증 실패: 양의 정수 필요 ({args.keep})")
+    if not args.repo_name or args.repo.rpartition("/")[2] != args.repo_name:
+        raise ValueError(
+            f"저장소 검증 실패: --repo-name({args.repo_name!r})이 "
+            f"--repo({args.repo!r})의 이름과 다름"
+        )
 
+    # 릴리스 없는 폴더를 가리려면 전체 목록 필요. 조회 실패는 예외로 끝나 삭제 0건
     raw = gh_runner(
         [
-            "release",
-            "list",
-            "-R",
-            args.repo,
-            "--limit",
-            "100",
-            "--json",
-            "tagName,isPrerelease,createdAt",
+            "api",
+            "--paginate",
+            f"repos/{args.repo}/releases?per_page=100",
+            "--jq",
+            RELEASE_FIELDS,
         ]
     )
-    releases = json.loads(raw)
+    releases = [json.loads(line) for line in raw.splitlines() if line.strip()]
     targets = select_prune_targets(releases, args.keep)
     client = s3 or _make_s3_client(args.endpoint)
 
@@ -426,10 +497,7 @@ def cmd_prune(
         size_sum = sum(int(o.get("Size", 0)) for o in objs)
         total_reclaimed += size_sum
         if not args.dry_run:
-            if objs:
-                for i in range(0, len(objs), 1000):
-                    batch = [{"Key": o["Key"]} for o in objs[i : i + 1000]]
-                    client.delete_objects(Bucket=args.bucket, Delete={"Objects": batch})
+            _delete_objects(client, args.bucket, objs)
             gh_runner(["release", "delete", tag, "-R", args.repo, "--yes", "--cleanup-tag"])
         deleted.append(
             {
@@ -440,6 +508,22 @@ def cmd_prune(
             }
         )
 
+    stored = _list_prefix_objects(client, args.bucket, f"{args.repo_name}/")
+    orphans, recent = select_orphan_folders(
+        stored, args.repo_name, releases, now or datetime.now(UTC)
+    )
+    orphan_deleted: list[dict[str, Any]] = []
+    for folder, objs in orphans.items():
+        if not args.dry_run:
+            _delete_objects(client, args.bucket, objs)
+        orphan_deleted.append(
+            {
+                "label": folder,
+                "s3_objects": len(objs),
+                "size_bytes": sum(int(o.get("Size", 0)) for o in objs),
+            }
+        )
+
     return {
         "ok": True,
         "dry_run": args.dry_run,
@@ -447,13 +531,19 @@ def cmd_prune(
         "delete_count": len(deleted),
         "reclaimed_bytes": total_reclaimed,
         "delete": deleted,
+        "orphans": {
+            "delete_count": len(orphan_deleted),
+            "reclaimed_bytes": sum(item["size_bytes"] for item in orphan_deleted),
+            "delete": orphan_deleted,
+            "recent": recent,
+        },
     }
 
 
 def build_parser() -> argparse.ArgumentParser:
     """CLI 인자 파서 생성."""
     parser = argparse.ArgumentParser(
-        description="UE 패키징 아티팩트 S3(MinIO) 업로드·승격·개발판 정리 CLI",
+        description="UE 패키징 아티팩트 S3(MinIO) 업로드·확인·승격·개발판 정리 CLI",
         epilog="예: uv run --script scripts/ue_artifacts.py prune --repo org/repo --repo-name repo --endpoint https://... --bucket unreal --keep 5 --dry-run",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -465,6 +555,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
     p_up.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
     p_up.add_argument("--github-output", type=Path, default=None, help="GITHUB_OUTPUT 파일 경로")
+
+    p_ck = sub.add_parser("check", help="발행할 파일이 모두 업로드돼 있는지 확인")
+    p_ck.add_argument("--repo-name", required=True, help="S3 경로용 저장소 이름")
+    p_ck.add_argument("--label", required=True, help="버전 라벨(폴더명)")
+    p_ck.add_argument("--file", action="append", required=True, help="파일 이름 (반복 가능)")
+    p_ck.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
+    p_ck.add_argument("--bucket", default="unreal", help="S3 버킷 이름")
 
     p_pr = sub.add_parser("promote", help="개발판 아티팩트를 정식판 경로로 멀티파트 승격")
     p_pr.add_argument("--repo", required=True, help="GitHub 저장소 (owner/name)")
@@ -481,7 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dir.add_argument("--archive-dir", type=Path, required=True, help="UE BuildArchive 디렉토리 경로")
     p_dir.add_argument("--folder-name", required=True, help="정규화할 최상위 폴더명")
 
-    p_rm = sub.add_parser("prune", help="오래된 개발판 Release·태그·S3 객체 정리")
+    p_rm = sub.add_parser("prune", help="오래된 개발판 Release·태그·S3 객체와 릴리스 없는 개발판 폴더 정리")
     p_rm.add_argument("--repo", required=True, help="GitHub 저장소 (owner/name)")
     p_rm.add_argument("--repo-name", required=True, help="S3 경로용 저장소 이름")
     p_rm.add_argument("--endpoint", required=True, help="S3 엔드포인트 URL")
@@ -499,6 +596,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "upload":
             out = cmd_upload(args)
+        elif args.command == "check":
+            out = cmd_check(args)
         elif args.command == "promote":
             out = cmd_promote(args)
         elif args.command == "prepare-dir":

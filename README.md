@@ -11,7 +11,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python` / 선택 `build-linux-server`·`build-win64-server`) 및 squash 병합 |
 | `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
 | `.github/workflows/ue-screens-cache.yml` | 발행 뒤 화면 테스트용 셰이더 캐시 갱신. 셰이더 입력이 같으면 생략 |
-| `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체 수동 정리 (`ue.toml` 연동) |
+| `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체와 릴리스 없는 개발판 폴더 수동 정리 (`ue.toml` 연동) |
 | `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
 | `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
 | `scripts/ue_config.py` | `.github/config/ue.toml` 파싱 및 스키마 검증 (`--no-check-uproject` 지원) |
@@ -27,7 +27,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_run_tests.py`, `scripts/ue_run_tests.ps1` | 자동화 테스트를 에디터 여러 개에 나눠 실행(Win64). 컨테이너 안에서 엔진에 든 파이썬으로 실행 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
 | `scripts/ue_test_proof.py` | PR 테스트 통과 기록 저장(`record`)·배포 전 조회(`check`) |
-| `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·개발판 정리 |
+| `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·발행 전 파일 확인·개발판 정리 |
 | `scripts/ue_create_tag.sh` | 정식 Release 직전 주석 태그 `vX.Y.Z` 생성 |
 
 ## `.github/config/ue.toml` 예시
@@ -202,6 +202,10 @@ python3 scripts/ue_init_repo.py \
 ## 캐시 및 아티팩트 정책
 
 - **대용량 아티팩트**: 패키징 결과물(`.zip`·`.tar.gz`)은 사설 S3(MinIO) 저장소에 멀티파트로 업로드하고, GitHub Release 본문에 다운로드 링크와 `SHA256SUMS` 파일을 첨부합니다. 압축 해제 시 최상위 폴더명은 파일명(확장자 제외)과 동일한 `<ProjectName>-<Target>-<Configuration>-<Tag>`(예: `DigitalTwin-Win64-Shipping-v0.1.0.dev343-g4368213`)로 정규화됩니다.
+- **다운로드 링크**: `ue-release.yml` 의 선택 입력 `artifacts_console_url`(호출 저장소 변수 `ARTIFACTS_CONSOLE_URL`)로 링크 종류를 정합니다.
+  - 있으면 MinIO 콘솔의 다운로드 주소입니다. 버킷이 비공개여도 콘솔에 로그인한 브라우저에서 누르면 바로 받아집니다. 로그인하지 않았으면 오류 화면이 나오므로, 본문의 콘솔 링크로 로그인한 뒤 다시 누릅니다.
+  - 없으면 `artifacts_endpoint` 의 S3 주소이고, 버킷이 익명 공개일 때만 받아집니다.
+  - 콘솔의 다운로드 주소는 공식 문서로 보장된 API 가 아닙니다. MinIO 업데이트로 링크가 깨지면 콘솔 화면에서 직접 받습니다.
 - **Release 제목**: 정식판·개발판 모두 태그 그대로(`vX.Y.Z`, `vX.Y.Z.devN-g<sha>`) 사용하며, 개발판은 GitHub Release의 `Pre-release` 플래그로 구분합니다.
 - **Release 본문**: 이전 판 태그부터 이번 커밋까지의 squash 커밋 제목 끝 `(#번호)`로 PR 을 찾아 `변경 내용` → `화면 비교` → `포함된 PR` → 이전 판 비교 링크 → `다운로드` 순서로 적습니다. 정식판은 이전 정식판부터 모읍니다.
   - PR 본문의 `## 릴리즈 노트` 절에 `- 추가: …`, `- 개선: …`, `- 수정: …`, `- 제거: …` 형식으로 적은 줄을 분류별로 옮깁니다. 절이 없으면 PR 제목으로 대신합니다(`feat`→추가, `fix`→수정, `perf`·`refactor`→개선, 그 밖은 PR 목록에만). PR 이 30개를 넘으면 제목만 적습니다.
@@ -209,7 +213,10 @@ python3 scripts/ue_init_repo.py \
   - `[screens]` 저장소는 두 판 사이에 바뀐 기준 화면의 이전·이후를 `화면 비교` 맨 앞에 자동으로 싣습니다. 이전 판의 기준이 옛 JPG 폴더에만 있으면(그 판의 `ue.toml` `baseline`) 그 그림이 이전 화면입니다. PR 본문의 `## 화면 비교` 와 합쳐 최대 10개이고, 넘는 장면은 이름만 적습니다.
   - 호출 저장소 `release.yml` 의 `jobs.release.permissions` 에 `contents: write` 와 `pull-requests: read` 가 필요합니다(`[screens]` 저장소는 `actions: write` 도). 비공개 저장소에서 `pull-requests: read` 가 없으면 PR 제목만 나오며, 조회에 실패해도 다운로드 절은 발행됩니다.
 - **정식판 재빌드 및 버전 주입**: 모든 개발판(`v0.X.Y.devN-g<sha7>`)·정식판(`vX.Y.Z`) 빌드 전 `scripts/ue_inject_version.py`로 `Config/DefaultGame.ini`의 `ProjectVersion`을 갱신합니다. 정식판은 UBT·DDC 캐시 기반 재빌드로 `pak` 안에 정식 버전이 정확히 포함됩니다.
-- **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다.
+- **개발판 보관**: `keep_dev`(기본 5개) 초과 개발판은 `(major, minor, patch, devN)` 숫자 순서로 정렬해 오래된 것부터 Release·태그·S3 객체를 정리합니다. `vX.Y.Z` 정식판은 보호됩니다. 정리는 개발판을 발행한 뒤와 `prune.yml` 수동 실행 때만 합니다.
+  - 대응하는 Release 가 없는 개발판 폴더(발행에 실패했거나 Release 를 손으로 지운 판)도 가장 최근 파일이 24시간을 넘었으면 지웁니다. 24시간이 지나지 않은 폴더는 결과 JSON 의 `orphans.recent` 에 나옵니다.
+  - 정식판 폴더와 개발판 이름이 아닌 폴더는 Release 가 없어도 지우지 않습니다. Release 목록 조회에 실패하면 아무것도 지우지 않습니다.
+  - 실패한 발행의 작업만 다시 돌리려면 24시간 안에 합니다. 그 뒤에는 먼저 올린 파일이 정리돼 발행 전 파일 확인에서 실패할 수 있으며, 이때는 전체 작업을 다시 돌립니다.
 - **DDC / UBT 캐시**: Linux는 `UE_SharedDataCachePath`/`UE_LocalDataCachePath`(밑줄), Windows는 `UE-SharedDataCachePath`/`UE-LocalDataCachePath`(하이픈)를 사용합니다. PR은 `base + head` 병합 트리에서 공유 DDC 읽기 전용·로컬 쓰기 DDC·UBT 캐시(`linux-${configuration}` / `win64-${configuration}`, `[server]` 는 `linux-server-${configuration}` / `win64-server-${configuration}`) 읽기 복사로 실행하며 UBT 캐시를 갱신하지 않습니다. `main` 성공 시에만 `.new` → `.prev` 백업 교체(중단 복구 포함)로 UBT 캐시를 갱신합니다.
 - **전용 데디케이티드 서버 (`[server]`)**: 선택 절로 생략 시 기존 저장소와 동일하게 동작합니다. 켜면 `ue-ci.yml` 이 `build-linux-server`/`build-win64-server` 를 병렬 실행해 `merge` 게이트에 반영하고, `ue-release.yml` 이 `<Project>Server-<OS>-<Configuration>-<Tag>` 아티팩트를 MinIO 와 릴리스 노트/`SHA256SUMS` 에 발행합니다. Win64 서버는 `build-ue-windows-image.yml` 의 `with_server=true`(`-set:WithServer=true`)로 빌드된 이미지가 필요합니다(기본 이미지는 서버 지원이 꺼져 있음).
 - **에셋 목록 캐시(Win64)**: 에디터 시작 때의 에셋 전체 훑기를 줄이려고 `Intermediate/CachedAssetRegistry` 를 `<windows_cache_root>\assetreg\<저장소>\<엔진 버전>\win64` 에 보관합니다. `[cache] enabled` 를 따르며 PR 은 읽기만, 기본 브랜치 릴리스가 패키징 성공 뒤 교체합니다. 엔진이 파일별 수정 시각으로 검증해 달라진 파일은 다시 읽고, `clean_cache = true` 면 읽지 않습니다.
@@ -226,5 +233,6 @@ python3 scripts/ue_init_repo.py \
 ## 필수 변수·시크릿 (호출 저장소)
 
 - Variables: `UE_REGISTRY`, `ARTIFACTS_ENDPOINT`
+- 선택 Variables: `ARTIFACTS_CONSOLE_URL` (아티팩트 버킷이 비공개일 때 Release 다운로드 링크에 쓸 MinIO 콘솔 주소)
 - Secrets: `UE_REGISTRY_USER`, `UE_REGISTRY_TOKEN`, `ARTIFACTS_ACCESS_KEY`, `ARTIFACTS_SECRET_KEY`
 - 선택 Secrets: `DIST_APP_ID`, `DIST_APP_PRIVATE_KEY` (PR 자동 병합 후 `release.yml` 자동 실행용 GitHub App), `SUBMODULES_TOKEN` (비공개 플러그인 서브모듈 체크아웃용), `UE_CACHE_READ_ACCESS_KEY`·`UE_CACHE_READ_SECRET_KEY` (`pr.yml` 의 공유 화면 캐시 읽기), `UE_CACHE_WRITE_ACCESS_KEY`·`UE_CACHE_WRITE_SECRET_KEY` (`screens-cache.yml` 의 공유 화면 캐시 갱신)

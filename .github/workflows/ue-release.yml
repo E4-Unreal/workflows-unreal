@@ -21,6 +21,11 @@ on:
         description: 사설 S3(MinIO) 아티팩트 저장소 주소
         required: true
         type: string
+      artifacts_console_url:
+        description: MinIO 콘솔 주소. 있으면 Release 링크를 로그인이 필요한 콘솔 다운로드 주소로 작성
+        required: false
+        type: string
+        default: ''
       workflows_ref:
         description: 보조 스크립트를 받을 E4-Unreal/workflows-unreal ref
         required: false
@@ -1402,6 +1407,7 @@ jobs:
           PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
           ENGINE_VER: ${{ needs.plan.outputs.engine_version }}
           ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          CONSOLE_URL: ${{ inputs.artifacts_console_url }}
           BUCKET: ${{ fromJSON(needs.plan.outputs.config).artifacts_bucket }}
           SCREENS: ${{ toJSON(fromJSON(needs.plan.outputs.config).screens) }}
           KEEP_DEV: ${{ fromJSON(needs.plan.outputs.config).keep_dev }}
@@ -1441,6 +1447,27 @@ jobs:
             echo "${WIN_SRV_SHA}  ${WIN_SRV_FILE}" >> "$SUMS"
           fi
 
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          # 실패한 작업만 다시 돌리면 앞서 올린 파일이 이미 정리됐을 수 있음
+          FILE_ARGS=()
+          for FILE in "$WIN_FILE" "$LIN_FILE" "$LIN_SRV_FILE" "$WIN_SRV_FILE"; do
+            if [ -n "$FILE" ]; then FILE_ARGS+=(--file "$FILE"); fi
+          done
+          uv run --script .ue-workflows/scripts/ue_artifacts.py check \
+            --repo-name "$REPO_NAME" \
+            --label "$TAG" \
+            --endpoint "$ENDPOINT" \
+            --bucket "$BUCKET" \
+            "${FILE_ARGS[@]}"
+
+          CONSOLE_ARGS=()
+          if [ -n "$CONSOLE_URL" ]; then
+            CONSOLE_ARGS=(--console-url "$CONSOLE_URL" --bucket "$BUCKET" --key-prefix "${REPO_NAME}/${TAG}")
+          fi
+
           SCREEN_ARGS=()
           if [ "$SCREENS" != "null" ]; then
             SCREEN_ARGS=(--screens "$SCREENS" --screens-repo app)
@@ -1453,6 +1480,7 @@ jobs:
             --sha "$SHA" \
             --engine-version "$ENGINE_VER" \
             "${ASSETS[@]}" \
+            "${CONSOLE_ARGS[@]}" \
             "${SCREEN_ARGS[@]}" \
             --output "$NOTES"
 
@@ -1473,10 +1501,6 @@ jobs:
           fi
 
           if [ "$MODE" = "dev" ]; then
-            if ! command -v uv >/dev/null 2>&1; then
-              curl -LsSf https://astral.sh/uv/install.sh | sh
-              export PATH="$HOME/.local/bin:$PATH"
-            fi
             uv run --script .ue-workflows/scripts/ue_artifacts.py prune \
               --repo "$REPO" \
               --repo-name "$REPO_NAME" \

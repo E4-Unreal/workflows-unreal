@@ -33,14 +33,16 @@ sequenceDiagram
     end
     Build->>Build: 패키징·폴더명 정규화
     Build->>MinIO: 멀티파트 업로드
+      GH->>MinIO: 업로드 파일 확인
       Build->>Notes: 태그·파일 정보
       Notes->>GH: 커밋 비교·PR 본문 조회
       GH-->>Notes: 릴리즈 노트·화면 비교
       Notes->>Notes: 바뀐 기준 화면 조회([screens])
-      Notes-->>GH: 본문 발행 (제목=TAG)
+      Notes-->>GH: 본문·콘솔 링크 발행 (제목=TAG)
     opt 개발판(dev)
       GH->>MinIO: keep_dev 초과 객체 삭제
       GH->>GH: 초과 Release·태그 삭제
+      GH->>MinIO: 릴리스 없는 폴더 삭제(24시간 경과)
     end
     opt [screens] 설정 (기본 브랜치)
       GH-)Screens: publish 가 screens-cache.yml 실행 요청

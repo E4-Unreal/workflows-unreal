@@ -27,6 +27,7 @@ flowchart TB
   ghrel["<b>GitHub Releases</b><br/>[External System]<br/>링크·SHA256·태그"]
 
   dev -->|PR·수동 실행| entry
+  dev -->|"로그인 후 다운로드 [HTTPS]"| minio
   dev -.->|신규 도입 CLI| init
   init -.->|템플릿 생성| cfg
   init -.->|워크플로 생성| entry
@@ -54,7 +55,7 @@ flowchart TB
   rel -->|"판 계산 [uses @v1]"| e4act
   ci -->|"pull [Docker]"| reg
   rel -->|"pull [Docker]"| reg
-  rel -->|"멀티파트 [S3]"| minio
+  rel -->|"멀티파트·정리 [S3]"| minio
   prune -->|"객체 삭제 [S3]"| minio
   rel -->|"생성·정리 [API]"| ghrel
   prune -->|"삭제 [API]"| ghrel

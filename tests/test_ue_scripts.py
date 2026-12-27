@@ -1958,6 +1958,10 @@ def _break_shared(shared: _SharedS3, monkeypatch: pytest.MonkeyPatch, damage: st
     elif damage == "timeout":
         ticks = iter(range(0, 100000, 100))
         monkeypatch.setattr(ue_screens_cache, "clock", lambda: float(next(ticks)))
+    elif damage == "timeout-tar":
+        # 묶음 첫 조각을 쓴 직후 마감 시각을 넘김
+        reads = iter([0.0] * 6)
+        monkeypatch.setattr(ue_screens_cache, "clock", lambda: next(reads, 1000.0))
     else:
         raise AssertionError(damage)
     shared.bodies[SHARED_LATEST] = json.dumps(latest).encode()
@@ -1977,6 +1981,7 @@ def _break_shared(shared: _SharedS3, monkeypatch: pytest.MonkeyPatch, damage: st
         "no-boto3",
         "no-filter",
         "timeout",
+        "timeout-tar",
     ],
 )
 def test_ue_screens_cache_shared_failure_uses_local(
@@ -2308,7 +2313,8 @@ def test_ue_screens_run_retries_without_packages_and_drops_keys(
         "UE_CACHE_ACCESS_KEY": ACCESS_VALUE,
         "UE_CACHE_SECRET_KEY": SECRET_VALUE,
     }
-    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+    shell = "pwsh" if shutil.which("pwsh") else "powershell"  # 워크플로는 pwsh
+    command = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
     done = subprocess.run(
         [*command, str(SCRIPTS_DIR / "ue_screens_run.ps1")],
         check=False,

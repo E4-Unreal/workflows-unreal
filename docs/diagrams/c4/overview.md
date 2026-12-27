@@ -23,6 +23,7 @@ flowchart TB
   e4act["<b>E4-Actions</b><br/>[External System]<br/>version·pr-ops"]
   reg[("<b>내부 레지스트리</b><br/>[External System]<br/>UE 이미지")]
   minio[("<b>NAS MinIO</b><br/>[External System]<br/>대용량 아티팩트 S3")]
+  shcache[("<b>ue-cache 버킷</b><br/>[External System]<br/>공유 화면 캐시")]
   ghrel["<b>GitHub Releases</b><br/>[External System]<br/>링크·SHA256·태그"]
 
   dev -->|PR·수동 실행| entry
@@ -37,7 +38,9 @@ flowchart TB
   rel -.->|"발행 뒤 실행 요청 [dispatch]"| entry
   screens -->|실행| scripts
   screens -->|"키 비교·교체 [파일]"| cache
+  screens -->|"키 비교·교체 [S3]"| shcache
   screens -->|"pull [Docker]"| reg
+  ci -->|"읽기 [S3]"| shcache
   ci -->|실행| scripts
   rel -->|실행| scripts
   ci -->|통과 기록| proof

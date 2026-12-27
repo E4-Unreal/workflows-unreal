@@ -22,7 +22,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_release_plan.py` | 시작 조건 및 판 정보 기반 실행 모드·이전 판 태그 결정 |
 | `scripts/ue_release_notes.py` | 이전 판 이후 병합된 PR 의 릴리즈 노트·화면 비교를 모아 Release 본문 생성 |
 | `scripts/ue_screens.py` | 화면 테스트 실행(`run`)·판정(`check`)·기준 화면 교체(`accept`), 엔진 실행 인자 정의 (`[screens]` 저장소만) |
-| `scripts/ue_screens_cache.py` | 화면 테스트용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`)·갱신 필요 판정(`fresh`) |
+| `scripts/ue_screens_cache.py` | 화면 테스트용 셰이더 캐시 사본 만들기(`restore`)·원본 교체(`save`)·갱신 필요 판정(`fresh`). 선택으로 러너들이 함께 쓰는 S3 캐시 사용 |
 | `scripts/ue_screens_run.ps1`, `scripts/ue_screens_container.ps1` | 러너에서 화면 테스트 컨테이너 실행, 컨테이너 안 준비와 `ue_screens.py run` 호출 |
 | `scripts/ue_run_tests.py`, `scripts/ue_run_tests.ps1` | 자동화 테스트를 에디터 여러 개에 나눠 실행(Win64). 컨테이너 안에서 엔진에 든 파이썬으로 실행 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
@@ -129,7 +129,7 @@ uv run --script scripts/ue_screens.py accept 01_main 05_devices --repo ../MyGame
 
 - CI 결과로 기준을 만들 때는 `gh run download <실행 id> -n Unreal-Screens-Win64 -D <폴더>` 후 `accept ... --from <폴더>` 입니다. CPU 렌더링은 PC 마다 화면이 조금 다를 수 있어 CI 에서 받은 화면을 기준으로 삼는 것이 안전합니다.
 - 옛 형식(`exec`·`baseline`, `filter` 없음)의 `[screens]` 는 설정 읽기·배포·릴리즈 노트는 되지만 PR 의 화면 검사가 실패합니다. 화면 테스트를 추가하는 PR 에서 함께 바꿉니다. `max_*` 키는 더 쓰지 않습니다.
-- 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. PR 은 사본만 쓰고, 갱신은 기본 브랜치 발행 뒤의 별도 실행이 합니다.
+- 셰이더 캐시는 `<windows_cache_root>\screens-ddc\<저장소>` 에 둡니다. PR 은 사본만 쓰고, 갱신은 기본 브랜치 발행 뒤의 별도 실행이 합니다. 러너가 여러 대면 아래 [공유 화면 캐시](#공유-화면-캐시-선택)로 한 러너가 갱신한 캐시를 함께 씁니다.
 
 ### 셰이더 캐시 갱신
 
@@ -153,18 +153,39 @@ jobs:
       contents: read
     with:
       registry: ${{ vars.UE_REGISTRY }}
+      artifacts_endpoint: ${{ vars.ARTIFACTS_ENDPOINT }}
       workflows_ref: v1
     secrets:
       UE_REGISTRY_USER: ${{ secrets.UE_REGISTRY_USER }}
       UE_REGISTRY_TOKEN: ${{ secrets.UE_REGISTRY_TOKEN }}
       # 비공개 서브모듈이 있는 저장소만
       SUBMODULES_TOKEN: ${{ secrets.SUBMODULES_TOKEN }}
+      # 공유 화면 캐시를 쓰는 저장소만
+      UE_CACHE_ACCESS_KEY: ${{ secrets.UE_CACHE_WRITE_ACCESS_KEY }}
+      UE_CACHE_SECRET_KEY: ${{ secrets.UE_CACHE_WRITE_SECRET_KEY }}
 ```
 
 - 갱신 전에 셰이더 입력의 해시를 비교합니다. 입력은 git 트리의 `*.usf`·`*.ush`·`*.uasset`·`*.umap`·`*.uproject`·`*.uplugin`·모든 `Config/` 폴더 파일, `[screens]` 값, 서브모듈 커밋, 컨테이너 이미지 ID 입니다.
 - 해시가 같고 저장한 지 7일 이내면 빌드·화면 테스트를 생략합니다. 키(`screens-ddc\<저장소>.key.json`)는 캐시 교체에 성공한 뒤에만 쓰고, 판정에 실패하면 갱신합니다.
 - C++ 만 고쳐 새 셰이더 조합이 생기면 최대 7일 동안 PR 의 화면 테스트가 그 조합을 다시 컴파일합니다(화면 판정은 그대로).
 - 갱신이 실패하면 `screens-cache` 실행이 실패로 표시됩니다. 발행 결과는 그대로이고 PR 검사는 옛 캐시로 동작합니다. 바로 다시 돌리려면 `gh workflow run screens-cache.yml` 을 실행합니다.
+
+### 공유 화면 캐시 (선택)
+
+비공개 S3(MinIO) 버킷 `ue-cache` 에 캐시를 올려 모든 Windows 러너가 같은 캐시로 시작하게 합니다. `ue-ci.yml` 과 `ue-screens-cache.yml` 에 다음을 모두 넘길 때만 켜지고, 넘기지 않으면 러너 캐시만 씁니다.
+
+| 재사용 워크플로 | 종류 | `pr.yml` 에서 넘길 값 | `screens-cache.yml` 에서 넘길 값 |
+|---|---|---|---|
+| `artifacts_endpoint` | 입력 | `vars.ARTIFACTS_ENDPOINT` | `vars.ARTIFACTS_ENDPOINT` |
+| `UE_CACHE_ACCESS_KEY` | 시크릿 | `secrets.UE_CACHE_READ_ACCESS_KEY` | `secrets.UE_CACHE_WRITE_ACCESS_KEY` |
+| `UE_CACHE_SECRET_KEY` | 시크릿 | `secrets.UE_CACHE_READ_SECRET_KEY` | `secrets.UE_CACHE_WRITE_SECRET_KEY` |
+
+- 화면 테스트는 공유 캐시 → 러너 캐시 → 빈 캐시 순서로 시작합니다. 접속 실패·접근 거부·해시 불일치·180초 초과 등 어떤 이유로든 공유 캐시를 쓰지 못하면 경고를 남기고 다음 순서로 가며, 그 때문에 검사가 실패하지는 않습니다. `boto3` 를 내려받지 못해도 같습니다. 출처(`shared`·`local`·`none`)·크기·준비 시간은 Step Summary 에 나옵니다.
+- 갱신 판정은 러너 캐시 대신 공유 캐시의 `latest.json` 에 적힌 해시와 시각으로 합니다. 판정에 실패하면 갱신합니다.
+- 갱신은 러너 캐시를 바꾼 뒤 묶음(`screens-ddc/<저장소>/<해시>-<실행 id>-<시도 번호>.tar`)을 올리고 마지막에 `latest.json` 을 바꿉니다. 업로드가 실패하면 `screens-cache` 실행이 실패하고 이전 `latest.json` 이 남습니다. 묶음은 최근 2개만 둡니다(옛 묶음 삭제 실패는 경고).
+- 갱신 때 공유 캐시가 20 GB 를 넘으면 받지 않고 빈 캐시에서 다시 만듭니다.
+- 해시에 컨테이너 이미지 ID 가 들어가므로 러너마다 이미지가 다르면 매번 갱신합니다. `셰이더 입력 키 비교` 단계 로그의 이미지 ID 로 비교합니다.
+- 키는 화면 테스트·키 비교·교체 단계에만 넘기고 컨테이너를 띄우기 전에 지웁니다. 읽기·쓰기 키를 나눠도 저장소에 push 할 수 있는 사람은 워크플로를 고쳐 둘 다 꺼낼 수 있으므로, 이 분리는 실수를 막는 용도입니다.
 
 ## 새 프로젝트 도입
 
@@ -206,4 +227,4 @@ python3 scripts/ue_init_repo.py \
 
 - Variables: `UE_REGISTRY`, `ARTIFACTS_ENDPOINT`
 - Secrets: `UE_REGISTRY_USER`, `UE_REGISTRY_TOKEN`, `ARTIFACTS_ACCESS_KEY`, `ARTIFACTS_SECRET_KEY`
-- 선택 Secrets: `DIST_APP_ID`, `DIST_APP_PRIVATE_KEY` (PR 자동 병합 후 `release.yml` 자동 실행용 GitHub App), `SUBMODULES_TOKEN` (비공개 플러그인 서브모듈 체크아웃용)
+- 선택 Secrets: `DIST_APP_ID`, `DIST_APP_PRIVATE_KEY` (PR 자동 병합 후 `release.yml` 자동 실행용 GitHub App), `SUBMODULES_TOKEN` (비공개 플러그인 서브모듈 체크아웃용), `UE_CACHE_READ_ACCESS_KEY`·`UE_CACHE_READ_SECRET_KEY` (`pr.yml` 의 공유 화면 캐시 읽기), `UE_CACHE_WRITE_ACCESS_KEY`·`UE_CACHE_WRITE_SECRET_KEY` (`screens-cache.yml` 의 공유 화면 캐시 갱신)

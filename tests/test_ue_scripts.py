@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import xml.etree.ElementTree as ET
 from argparse import Namespace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1402,6 +1406,14 @@ def test_ue_init_repo_lifecycle(tmp_path: Path) -> None:
     )
     assert "'!v*.dev*'" in rel_yml
     assert "pull-requests: read" in rel_yml
+    pr_yml = (tmp_path / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
+    assert "UE_CACHE_ACCESS_KEY: ${{ secrets.UE_CACHE_READ_ACCESS_KEY }}" in pr_yml
+    assert "UE_CACHE_SECRET_KEY: ${{ secrets.UE_CACHE_READ_SECRET_KEY }}" in pr_yml
+    assert "artifacts_endpoint: ${{ vars.ARTIFACTS_ENDPOINT }}" in pr_yml
+    assert "UE_CACHE_WRITE" not in pr_yml
+    assert {
+        f"UE_CACHE_{role}_{kind}_KEY" for role in ("READ", "WRITE") for kind in ("ACCESS", "SECRET")
+    } <= set(created["optional_secrets"])
     prune_yml = (tmp_path / ".github" / "workflows" / "prune.yml").read_text(
         encoding="utf-8"
     )
@@ -1556,6 +1568,7 @@ def _fresh(
     *,
     image: str = "sha256:one",
     screens: dict[str, str] = CACHE_SCREENS,
+    endpoint: str = "",
 ) -> dict[str, Any]:
     output = tmp_path / "out.txt"
     output.unlink(missing_ok=True)
@@ -1563,6 +1576,8 @@ def _fresh(
     args = ["fresh", "--root", str(tmp_path / "cache"), "--repo-name", "game"]
     args += ["--repo", str(tmp_path / "app"), "--config-env", "UE_TEST_CACHE_CONFIG"]
     args += [f"--image-id={image}", "--github-output", str(output)]
+    if endpoint:
+        args.append(f"--endpoint={endpoint}")
     assert ue_screens_cache.main(args) == 0
     result = dict(json.loads(capsys.readouterr().out))
     lines = output.read_text(encoding="utf-8").splitlines()
@@ -1758,6 +1773,572 @@ def test_ue_screens_cache_workflow_order() -> None:
     release = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
     assert "gh workflow run screens-cache.yml" in release
     assert "\n  screens-cache:\n" not in release
+
+
+SHARED_PREFIX = "screens-ddc/game/"
+SHARED_LATEST = f"{SHARED_PREFIX}latest.json"
+SHARED_KEY = "a" * 64
+SHARED_ENDPOINT = "https://cache.example.invalid"
+ACCESS_VALUE, SECRET_VALUE = "access-value-1", "secret-value-2"
+
+
+class _SharedS3(_FakeS3):
+    """본문까지 기억하는 공유 캐시 대역. fail 에 이름을 넣은 호출은 예외."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bodies: dict[str, bytes] = {}
+        self.fail: dict[str, Exception] = {}
+        self.read: list[str] = []
+        self.delete_errors: list[dict[str, str]] = []
+
+    def _enter(self, call: str) -> None:
+        if call in self.fail:
+            raise self.fail[call]
+
+    def store(self, key: str, body: bytes) -> None:
+        self.objects = [item for item in self.objects if item["Key"] != key]
+        stamp = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=len(self.bodies))
+        self.objects.append({"Key": key, "Size": len(body), "LastModified": stamp})
+        self.bodies[key] = body
+
+    def upload_file(
+        self,
+        filename: str,
+        bucket: str,
+        key: str,
+        ExtraArgs: dict[str, Any] | None = None,
+        Config: Any = None,
+    ) -> None:
+        self._enter("upload_file")
+        assert bucket == "ue-cache"
+        self.store(key, Path(filename).read_bytes())
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
+        self._enter("put_object")
+        self.store(Key, Body)
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+        self._enter("get_object")
+        self.read.append(Key)
+        return {"Body": io.BytesIO(self.bodies[Key])}
+
+    def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> dict[str, Any]:
+        self._enter("delete_objects")
+        if not self.delete_errors:
+            super().delete_objects(Bucket=Bucket, Delete=Delete)
+        return {"Errors": self.delete_errors}
+
+    def names(self) -> set[str]:
+        return {item["Key"] for item in self.objects}
+
+    def latest(self) -> dict[str, Any]:
+        return dict(json.loads(self.bodies[SHARED_LATEST]))
+
+
+@pytest.fixture
+def shared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SharedS3:
+    """키 두 개가 있는 환경과 공유 캐시 대역."""
+    fake = _SharedS3()
+    (tmp_path / "temp").mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "temp"))
+    monkeypatch.setenv("UE_CACHE_ACCESS_KEY", ACCESS_VALUE)
+    monkeypatch.setenv("UE_CACHE_SECRET_KEY", SECRET_VALUE)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setattr(ue_screens_cache, "make_client", lambda endpoint, **options: fake)
+    return fake
+
+
+def _shared_main(
+    command: str, root: Path, work: Path, *extra: str, endpoint: str = SHARED_ENDPOINT
+) -> int:
+    args = [command, "--root", str(root), "--repo-name", "game", "--work", str(work)]
+    return ue_screens_cache.main([*args, f"--endpoint={endpoint}", *extra])
+
+
+def _shared_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: int, body: bytes = b"shared"
+) -> int:
+    """다른 러너(runner-a)에서 저장."""
+    monkeypatch.setenv("GITHUB_RUN_ID", str(run))
+    work = tmp_path / "save-work"
+    (work / "Zen").mkdir(parents=True, exist_ok=True)
+    (work / "Zen/a.bin").write_bytes(body)
+    return _shared_main("save", tmp_path / "runner-a", work, f"--key={SHARED_KEY}")
+
+
+def _local_cache(root: Path) -> None:
+    current = root / "screens-ddc/game"
+    current.mkdir(parents=True)
+    (current / "local.bin").write_bytes(b"local")
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_ue_screens_cache_shared_hit_on_other_runner(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _shared_save(tmp_path, monkeypatch, 7) == 0
+    name = f"{SHARED_PREFIX}{SHARED_KEY}-7-1.tar"
+    assert json.loads(capsys.readouterr().out)["object"] == name
+    latest = shared.latest()
+    assert latest == {
+        "object": name,
+        "key": SHARED_KEY,
+        "sha256": hashlib.sha256(shared.bodies[name]).hexdigest(),
+        "bytes": 6,
+        "saved_at": latest["saved_at"],
+    }
+    assert _files(tmp_path / "runner-a/screens-ddc/game") == {"Zen/a.bin": b"shared"}
+
+    root, work = tmp_path / "runner-b", tmp_path / "work"
+    _local_cache(root)
+    before = _files(root)
+    work.mkdir()
+    (work / "stale.bin").write_bytes(b"stale")
+    assert _shared_main("restore", root, work) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["hit"], result["source"], result["bytes"]) == (True, "shared", 6)
+    assert _files(work) == {"Zen/a.bin": b"shared"}
+    assert _files(root) == before
+    assert list((tmp_path / "temp").iterdir()) == []
+
+
+def _tar(name: str, body: bytes = b"evil") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        good = tarfile.TarInfo("ok.bin")
+        good.size = 2
+        archive.addfile(good, io.BytesIO(b"ok"))
+        info = tarfile.TarInfo(name)
+        info.size = len(body)
+        archive.addfile(info, io.BytesIO(body))
+    return buffer.getvalue()
+
+
+def _break_shared(shared: _SharedS3, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+    from botocore.exceptions import ClientError
+
+    latest = shared.latest()
+    name = latest["object"]
+    if damage == "connect":
+        shared.fail["get_object"] = ConnectionError("refused")
+    elif damage == "denied":
+        error = {"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}
+        shared.fail["get_object"] = ClientError(error, "GetObject")
+    elif damage == "unexpected":
+        shared.fail["get_object"] = RuntimeError("bug")
+    elif damage == "hash":
+        shared.bodies[name] = shared.bodies[name][:-1] + b"x"
+    elif damage == "missing-tar":
+        del shared.bodies[name]
+    elif damage == "not-tar":
+        shared.bodies[name] = b"not a tar"
+        latest["sha256"] = hashlib.sha256(b"not a tar").hexdigest()
+    elif damage == "traversal":
+        shared.bodies[name] = _tar("../../escape.bin")
+        latest["sha256"] = hashlib.sha256(shared.bodies[name]).hexdigest()
+    elif damage == "no-boto3":
+
+        def missing(endpoint: str, **options: Any) -> Any:
+            raise ImportError("No module named 'boto3'")
+
+        monkeypatch.setattr(ue_screens_cache, "make_client", missing)
+    elif damage == "no-filter":
+        monkeypatch.delattr(tarfile, "data_filter")
+    elif damage == "timeout":
+        ticks = iter(range(0, 100000, 100))
+        monkeypatch.setattr(ue_screens_cache, "clock", lambda: float(next(ticks)))
+    elif damage == "timeout-tar":
+        # 묶음 첫 조각을 쓴 직후 마감 시각을 넘김
+        reads = iter([0.0] * 6)
+        monkeypatch.setattr(ue_screens_cache, "clock", lambda: next(reads, 1000.0))
+    else:
+        raise AssertionError(damage)
+    shared.bodies[SHARED_LATEST] = json.dumps(latest).encode()
+
+
+@pytest.mark.parametrize("local", [True, False], ids=["local", "no-local"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "connect",
+        "denied",
+        "unexpected",
+        "hash",
+        "missing-tar",
+        "not-tar",
+        "traversal",
+        "no-boto3",
+        "no-filter",
+        "timeout",
+        "timeout-tar",
+    ],
+)
+def test_ue_screens_cache_shared_failure_uses_local(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    damage: str,
+    local: bool,
+) -> None:
+    assert _shared_save(tmp_path, monkeypatch, 7) == 0
+    capsys.readouterr()
+    _break_shared(shared, monkeypatch, damage)
+    root, work = tmp_path / "runner-b", tmp_path / "work"
+    if local:
+        _local_cache(root)
+    assert _shared_main("restore", root, work) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["source"] == ("local" if local else "none")
+    assert "::warning" in captured.err
+    assert _files(work) == ({"local.bin": b"local"} if local else {})
+    assert list((tmp_path / "temp").iterdir()) == []
+    assert not list(tmp_path.rglob("escape.bin"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"object": "screens-ddc/other/a.tar"},
+        {"object": "screens-ddc/game/../other/a.tar"},
+        {"object": "screens-ddc/game/a.zip"},
+        {"object": 1},
+        {"key": "short"},
+        {"sha256": "A" * 64},
+        {"bytes": "6"},
+        {"bytes": True},
+        {"bytes": -1},
+        {"saved_at": "now"},
+        {"saved_at": float("nan")},
+        {"saved_at": None},
+    ],
+    ids=str,
+)
+def test_ue_screens_cache_shared_latest_is_validated(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, Any],
+) -> None:
+    assert _shared_save(tmp_path, monkeypatch, 7) == 0
+    capsys.readouterr()
+    shared.bodies[SHARED_LATEST] = json.dumps(shared.latest() | change).encode()
+    assert _shared_main("restore", tmp_path / "runner-b", tmp_path / "work") == 0
+    assert json.loads(capsys.readouterr().out)["source"] == "none"
+    assert shared.read == [SHARED_LATEST]  # 묶음은 요청하지 않음
+
+
+@pytest.mark.parametrize("body", [b"[]", b"{}", b"{", b"\xff", b" " * 70000 + b"{}"])
+def test_ue_screens_cache_shared_latest_malformed(
+    tmp_path: Path,
+    shared: _SharedS3,
+    capsys: pytest.CaptureFixture[str],
+    body: bytes,
+) -> None:
+    shared.store(SHARED_LATEST, body)
+    _local_cache(tmp_path / "runner-b")
+    assert _shared_main("restore", tmp_path / "runner-b", tmp_path / "work") == 0
+    assert json.loads(capsys.readouterr().out)["source"] == "local"
+
+
+@pytest.mark.parametrize(("size", "source"), [(20 * 1024**3, "shared"), (20 * 1024**3 + 1, "none")])
+def test_ue_screens_cache_shared_over_limit_starts_empty(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    size: int,
+    source: str,
+) -> None:
+    assert _shared_save(tmp_path, monkeypatch, 7) == 0
+    shared.bodies[SHARED_LATEST] = json.dumps(shared.latest() | {"bytes": size}).encode()
+    root, work = tmp_path / "runner-b", tmp_path / "work"
+    _local_cache(root)
+    capsys.readouterr()
+    assert _shared_main("restore", root, work, "--fresh-if-large") == 0
+    assert json.loads(capsys.readouterr().out)["source"] == source
+    # 상한 초과면 묶음도 로컬 캐시도 쓰지 않음
+    assert _files(work) == ({"Zen/a.bin": b"shared"} if source == "shared" else {})
+    assert (len(shared.read) == 2) is (source == "shared")
+
+
+@pytest.mark.parametrize("call", ["upload_file", "put_object"])
+def test_ue_screens_cache_failed_upload_keeps_latest(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    call: str,
+) -> None:
+    assert _shared_save(tmp_path, monkeypatch, 7) == 0
+    before = shared.latest()
+    shared.fail[call] = ConnectionError("reset")
+    assert _shared_save(tmp_path, monkeypatch, 8, b"second") == 1
+    assert "::error" in capsys.readouterr().err
+    assert shared.latest() == before and before["object"] in shared.names()
+    assert _files(tmp_path / "runner-a/screens-ddc/game") == {"Zen/a.bin": b"second"}
+    assert list((tmp_path / "temp").iterdir()) == []
+
+
+def test_ue_screens_cache_prunes_old_archives(
+    tmp_path: Path, shared: _SharedS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    others = {"screens-ddc/game2/x.tar", "screens-ddc/other/x.tar", f"{SHARED_PREFIX}note.txt"}
+    for name in others:
+        shared.store(name, b"keep")
+    for run in (1, 2, 3):
+        assert _shared_save(tmp_path, monkeypatch, run) == 0
+    archives = {f"{SHARED_PREFIX}{SHARED_KEY}-{run}-1.tar" for run in (2, 3)}
+    assert shared.names() == others | archives | {SHARED_LATEST}
+
+    # 서버 시각이 어긋나 방금 올린 묶음이 가장 오래돼 보여도 보호
+    for item in shared.objects:
+        item["LastModified"] += timedelta(days=30)
+    assert _shared_save(tmp_path, monkeypatch, 4) == 0
+    archives = {f"{SHARED_PREFIX}{SHARED_KEY}-{run}-1.tar" for run in (3, 4)}
+    assert shared.names() == others | archives | {SHARED_LATEST}
+    assert shared.latest()["object"] == f"{SHARED_PREFIX}{SHARED_KEY}-4-1.tar"
+
+
+@pytest.mark.parametrize("partial", [True, False], ids=["reported", "raised"])
+def test_ue_screens_cache_failed_prune_only_warns(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    partial: bool,
+) -> None:
+    for run in (1, 2):
+        assert _shared_save(tmp_path, monkeypatch, run) == 0
+    assert "::warning" not in capsys.readouterr().err
+    if partial:
+        shared.delete_errors = [{"Key": "k", "Code": "AccessDenied"}]
+    else:
+        shared.fail["delete_objects"] = ConnectionError("reset")
+    assert _shared_save(tmp_path, monkeypatch, 3) == 0
+    assert "::warning" in capsys.readouterr().err
+    assert shared.latest()["object"].endswith("-3-1.tar")
+
+
+@pytest.mark.parametrize(
+    ("access", "secret", "endpoint", "warned"),
+    [
+        ("", "", "", False),
+        ("", "", SHARED_ENDPOINT, False),
+        (ACCESS_VALUE, "", SHARED_ENDPOINT, True),
+        ("", SECRET_VALUE, SHARED_ENDPOINT, True),
+        ("", SECRET_VALUE, "", True),
+        (ACCESS_VALUE, SECRET_VALUE, "", True),
+    ],
+    ids=["none", "endpoint-only", "access-only", "secret-only", "secret-alone", "no-endpoint"],
+)
+def test_ue_screens_cache_incomplete_shared_settings_stay_local(
+    tmp_path: Path,
+    shared: _SharedS3,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    access: str,
+    secret: str,
+    endpoint: str,
+    warned: bool,
+) -> None:
+    monkeypatch.setenv("UE_CACHE_ACCESS_KEY", access)
+    monkeypatch.setenv("UE_CACHE_SECRET_KEY", secret)
+    root, work = tmp_path / "root", tmp_path / "work"
+    _local_cache(root)
+    assert _shared_main("restore", root, work, endpoint=endpoint) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["source"] == "local"
+    assert ("::warning" in captured.err) is warned
+    assert ACCESS_VALUE not in captured.err and SECRET_VALUE not in captured.err
+    assert _shared_main("save", root, work, endpoint=endpoint) == 0
+    assert set(json.loads(capsys.readouterr().out)) == {"bytes", "seconds"}
+    assert shared.read == [] and shared.names() == set()
+
+
+@pytest.mark.parametrize("command", ["restore", "save"])
+def test_ue_screens_cache_hides_keys_in_errors(
+    tmp_path: Path,
+    shared: _SharedS3,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    leak = ValueError(f"Invalid header value {ACCESS_VALUE}/{SECRET_VALUE}")
+    shared.fail |= {"get_object": leak, "upload_file": leak}
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.bin").write_bytes(b"a")
+    assert _shared_main(command, tmp_path / "root", work) == (command == "save")
+    captured = capsys.readouterr()
+    assert "Invalid header value" in captured.err
+    text = captured.out + captured.err
+    assert ACCESS_VALUE not in text and SECRET_VALUE not in text
+
+
+def _publish_key(shared: _SharedS3, key: str, age_days: float = 0) -> None:
+    record = {"object": f"{SHARED_PREFIX}x.tar", "key": key, "sha256": "b" * 64, "bytes": 1}
+    record["saved_at"] = time.time() - age_days * 86400
+    shared.store(SHARED_LATEST, json.dumps(record).encode())
+
+
+@pytest.mark.parametrize(
+    ("age_days", "same_key", "fresh"),
+    [(0.1, True, True), (6.9, True, True), (7.1, True, False), (0.1, False, False)],
+    ids=["same", "within", "expired", "changed"],
+)
+def test_ue_screens_cache_fresh_uses_shared_record(
+    tmp_path: Path,
+    shared: _SharedS3,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    age_days: float,
+    same_key: bool,
+    fresh: bool,
+) -> None:
+    """로컬 캐시가 없는 러너에서도 공유 기록만으로 판정."""
+    _cache_app(tmp_path / "app")
+    key = _fresh(tmp_path, capsys, monkeypatch, endpoint=SHARED_ENDPOINT)["key"]
+    _publish_key(shared, key if same_key else "c" * 64, age_days)
+    result = _fresh(tmp_path, capsys, monkeypatch, endpoint=SHARED_ENDPOINT)
+    assert (result["fresh"], result["key"]) == (fresh, key)
+
+
+def test_ue_screens_cache_fresh_shared_failure_refreshes(
+    tmp_path: Path,
+    shared: _SharedS3,
+    cached_app: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """로컬 캐시가 최신이어도 공유 판정 실패는 갱신. 키는 저장에 쓰도록 유지."""
+    local = _fresh(tmp_path, capsys, monkeypatch)
+    assert local["fresh"] is True
+    shared.fail["get_object"] = RuntimeError(f"bug {SECRET_VALUE}")
+    result = _fresh(tmp_path, capsys, monkeypatch, endpoint=SHARED_ENDPOINT)
+    assert (result["fresh"], result["key"]) == (False, local["key"])
+    assert SECRET_VALUE not in result["reason"]
+
+
+def test_ue_artifacts_client_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARTIFACTS_ACCESS_KEY", "artifact-id")
+    monkeypatch.setenv("ARTIFACTS_SECRET_KEY", "artifact-secret")
+    config = ue_artifacts._make_s3_client(SHARED_ENDPOINT).meta.config
+    assert (config.connect_timeout, config.read_timeout) == (30, 300)
+    assert config.retries["total_max_attempts"] == 4
+
+    options: dict[str, Any] = {"access_envs": ("UE_TEST_ID",), "secret_envs": ("UE_TEST_SECRET",)}
+    with pytest.raises(ValueError, match="UE_TEST_ID/UE_TEST_SECRET"):
+        ue_artifacts._make_s3_client(SHARED_ENDPOINT, **options)
+    monkeypatch.setenv("UE_TEST_ID", "cache-id")
+    monkeypatch.setenv("UE_TEST_SECRET", "cache-secret")
+    options |= {"connect_timeout": 5, "read_timeout": 30, "max_attempts": 2}
+    config = ue_artifacts._make_s3_client(SHARED_ENDPOINT, **options).meta.config
+    assert (config.connect_timeout, config.read_timeout) == (5, 30)
+    assert config.retries["total_max_attempts"] == 3
+
+
+@pytest.mark.parametrize(
+    ("workflow", "steps"),
+    [
+        ("ue-ci.yml", ["화면 테스트 (CPU 렌더링)"]),
+        (
+            "ue-screens-cache.yml",
+            ["셰이더 입력 키 비교", "에디터 빌드 및 화면 테스트", "셰이더 캐시 교체"],
+        ),
+    ],
+)
+def test_ue_screens_cache_keys_only_in_needed_steps(workflow: str, steps: list[str]) -> None:
+    text = (SCRIPTS_DIR.parent / ".github/workflows" / workflow).read_text(encoding="utf-8")
+    header, _, jobs = text.partition("\njobs:\n")
+    assert re.search(r"artifacts_endpoint:\n(?: {8}.*\n)*? {8}required: false\n", header)
+    for name in ("UE_CACHE_ACCESS_KEY", "UE_CACHE_SECRET_KEY"):
+        assert f"      {name}:\n        required: false\n" in header
+        blocks = [block for block in jobs.split("      - name: ") if f"secrets.{name}" in block]
+        assert [block.splitlines()[0] for block in blocks] == steps
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 러너용 PowerShell 스크립트")
+@pytest.mark.parametrize("cache_ddc", [True, False])
+def test_ue_screens_run_retries_without_packages_and_drops_keys(
+    tmp_path: Path, cache_ddc: bool
+) -> None:
+    """uv·docker 자리에 기록용 배치 파일을 두고 러너 스크립트를 실제로 실행."""
+    tools, screens = tmp_path / "tools", tmp_path / "screens"
+    tools.mkdir()
+    calls, docker_env = tmp_path / "calls.txt", tmp_path / "docker-env.txt"
+    summary = tmp_path / "summary.md"
+    (tools / "uv.cmd").write_text(
+        "@echo off\n"
+        f'echo %*>>"{calls}"\n'
+        'if "%2"=="--script" (\n'
+        f'  echo x>"{screens}\\ddc\\partial.bin"\n'
+        "  exit /b 2\n"
+        ")\n"
+        'echo {"hit": true, "bytes": 1073741824, "seconds": 1.5, "source": "local"}\n',
+        encoding="ascii",
+    )
+    (tools / "docker.cmd").write_text(
+        f'@echo off\nif "%1"=="run" set>"{docker_env}"\n', encoding="ascii"
+    )
+    config = {
+        "screens": {"filter": "Game."},
+        "cache_ddc": cache_ddc,
+        "windows_cache_root": str(tmp_path / "cache"),
+        "project_name": "Game",
+        "uproject": "Game/Game.uproject",
+    }
+    env = {
+        **os.environ,
+        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+        "CONFIG_JSON": json.dumps(config),
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "SCREENS_DIR": str(screens),
+        "REPO_NAME": "game",
+        "IMAGE": "ue:test",
+        "CONTAINER_BASE": "ue-1",
+        "UE_CACHE_ENDPOINT": SHARED_ENDPOINT,
+        "UE_CACHE_ACCESS_KEY": ACCESS_VALUE,
+        "UE_CACHE_SECRET_KEY": SECRET_VALUE,
+    }
+    shell = "pwsh" if shutil.which("pwsh") else "powershell"  # 워크플로는 pwsh
+    command = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+    done = subprocess.run(
+        [*command, str(SCRIPTS_DIR / "ue_screens_run.ps1")],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    passed = docker_env.read_text(encoding="utf-8", errors="replace")
+    assert "UE_SCREENS_PROJECT=" in passed
+    assert "UE_CACHE_ACCESS_KEY" not in passed and "UE_CACHE_SECRET_KEY" not in passed
+    assert not (screens / "ddc/partial.bin").exists()
+    if not cache_ddc:
+        assert not calls.exists()
+        return
+    first, second = calls.read_text(encoding="utf-8", errors="replace").splitlines()
+    assert first.startswith("run --script ")
+    assert second.startswith("run --no-project python ")
+    for call in (first, second):
+        assert f"--endpoint={SHARED_ENDPOINT}" in call
+        assert ACCESS_VALUE not in call and SECRET_VALUE not in call
+    assert "local" in summary.read_text(encoding="utf-8-sig")
 
 
 def _head(repo: Path) -> str:

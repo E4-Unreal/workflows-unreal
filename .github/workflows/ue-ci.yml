@@ -42,6 +42,11 @@ on:
         required: false
         type: string
         default: arc-linux-low
+      artifacts_endpoint:
+        description: 공유 화면 캐시 S3(MinIO) 주소 (비우거나 UE_CACHE_* 시크릿이 없으면 러너 로컬 캐시만 사용)
+        required: false
+        type: string
+        default: ''
     secrets:
       UE_REGISTRY_USER:
         required: true
@@ -52,6 +57,10 @@ on:
       DIST_APP_ID:
         required: false
       DIST_APP_PRIVATE_KEY:
+        required: false
+      UE_CACHE_ACCESS_KEY:
+        required: false
+      UE_CACHE_SECRET_KEY:
         required: false
 
 permissions:
@@ -647,6 +656,9 @@ jobs:
           CONFIG_JSON: ${{ needs.plan.outputs.config }}
           REPO_NAME: ${{ github.event.repository.name }}
           SCREENS_DIR: ${{ runner.temp }}\ue-screens
+          UE_CACHE_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          UE_CACHE_ACCESS_KEY: ${{ secrets.UE_CACHE_ACCESS_KEY }}
+          UE_CACHE_SECRET_KEY: ${{ secrets.UE_CACHE_SECRET_KEY }}
         run: |
           & .ue-workflows/scripts/ue_screens_run.ps1
           exit $LASTEXITCODE

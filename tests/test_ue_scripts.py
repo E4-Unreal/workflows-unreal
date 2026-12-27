@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,7 @@ class _FakeS3:
         self.uploaded: list[dict[str, Any]] = []
         self.copied: list[dict[str, Any]] = []
         self.deleted: list[str] = []
+        self.refuse_delete = False
 
     def get_paginator(self, name: str) -> _FakePaginator:
         assert name == "list_objects_v2"
@@ -90,10 +92,13 @@ class _FakeS3:
         )
         self.objects.append({"Key": key, "Size": 100})
 
-    def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> None:
+    def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> dict[str, Any]:
         keys = {item["Key"] for item in Delete["Objects"]}
+        if self.refuse_delete:
+            return {"Errors": [{"Key": key, "Code": "AccessDenied"} for key in sorted(keys)]}
         self.deleted.extend(sorted(keys))
         self.objects = [o for o in self.objects if o["Key"] not in keys]
+        return {}
 
 
 def test_ue_config_valid_and_defaults(tmp_path: Path) -> None:
@@ -728,6 +733,185 @@ def test_ue_release_notes_cli_writes_utf8_file(
     assert json.loads(capsys.readouterr().out)["output"] == str(output)
 
 
+CONSOLE_KEY = "prefix=game%2Fv0.1.0.dev2-gbbbbbbb%2F"
+CONSOLE_API = "https://console.example/api/v1/buckets/unreal/objects/download?" + CONSOLE_KEY
+
+
+@pytest.mark.parametrize("console", ["https://console.example", " https://console.example/\n"])
+def test_ue_release_notes_console_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, console: str
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    output = tmp_path / "notes.md"
+    args = ["--repo", NOTES_REPO, "--tag", TAG, "--sha", "HEADSHA", "--engine-version", "5.9"]
+    args += ["--output", str(output), "--asset", *WIN_ASSET, "--asset", *LINUX_ASSET]
+    args += ["--console-url", console, "--bucket", "unreal", "--key-prefix", f"game/{TAG}"]
+    assert ue_release_notes.main(args) == 0
+    notes = output.read_text(encoding="utf-8")
+    assert f"- **Win64**: [Game.zip]({CONSOLE_API}Game.zip)\n  - SHA256: `{'a' * 64}`" in notes
+    assert f"- **Linux**: [Game.tar.gz]({CONSOLE_API}Game.tar.gz)\n" in notes
+    assert "https://s3/" not in notes
+    assert "(https://console.example)에 로그인" in notes
+    assert ue_artifacts._parse_release_sha256_map(notes) == {
+        "Game.zip": "a" * 64,
+        "Game.tar.gz": "b" * 64,
+    }
+
+
+def test_ue_release_notes_console_link_encodes_key() -> None:
+    url = ue_release_notes.console_download_url("https://c", "unreal", "game/v1/내 게임+1&2.zip")
+    assert url.endswith("?prefix=game%2Fv1%2F%EB%82%B4%20%EA%B2%8C%EC%9E%84%2B1%262.zip")
+
+
+@pytest.mark.parametrize("missing", ["--bucket", "--key-prefix"])
+def test_ue_release_notes_console_needs_location(tmp_path: Path, missing: str) -> None:
+    options = {"--bucket": "unreal", "--key-prefix": "game/v1"}
+    del options[missing]
+    args = ["--repo", NOTES_REPO, "--tag", TAG, "--sha", "S", "--engine-version", "5.9"]
+    args += ["--output", str(tmp_path / "n.md"), "--console-url", "https://c"]
+    args += [item for pair in options.items() for item in pair]
+    with pytest.raises(SystemExit) as exc:
+        ue_release_notes.main(args)
+    assert exc.value.code == 2
+
+
+def _bash() -> str:
+    """Windows 는 WSL 의 bash 대신 Git 에 든 bash."""
+    if sys.platform == "win32":
+        roots = Path(shutil.which("git") or "").resolve().parents
+        bash = next((str(p) for r in roots if (p := r / "bin/bash.exe").is_file()), "")
+    else:
+        bash = shutil.which("bash") or ""
+    if not bash:
+        pytest.skip("bash 없음")
+    return bash
+
+
+def _publish(tmp_path: Path, *, mode: str = "dev", check_code: int = 0, **env: str) -> Any:
+    """파일 확인·발행 단계의 셸을 그대로 실행. gh·uv 는 호출만 기록하고 본문 스크립트는 실물."""
+    workflow = SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml"
+    steps = workflow.read_text(encoding="utf-8").split("\n  publish:\n")[1].split("      - name: ")
+    script = ""
+    for name in ("업로드 파일 확인", "GitHub Release 발행 및 개발판 자동 정리"):
+        step = next(step for step in steps if step.startswith(f"{name}\n"))
+        block = re.search(r"        run: \|\n((?: {10}.*\n|\n)+)", step)
+        assert block
+        script += re.sub(r"^ {10}", "", block[1], flags=re.MULTILINE)
+    assert "${{" not in script
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    shutil.copytree(SCRIPTS_DIR, tmp_path / ".ue-workflows/scripts")
+    shims = {
+        "python3": f'exec "{Path(sys.executable).as_posix()}" "$@"',
+        "uv": '(printf "uv "; printf "%q " "$@"; echo) >> calls.txt\n'
+        f'case "$*" in *"ue_artifacts.py check"*) exit {check_code};; esac',
+        "gh": 'echo "gh $*" >> calls.txt\n'
+        'case "$1 $2" in "release view"|"api "*) exit 1;; esac\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  if [ "$1" = "--notes-file" ]; then cp "$2" notes.md; fi\n  shift\ndone',
+    }
+    for name, body in shims.items():
+        path = tools / name
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    (tmp_path / "step.sh").write_text(
+        f'export PATH="$PWD/tools:$PATH"\n{script}', encoding="utf-8", newline="\n"
+    )
+    names = {
+        "WIN": "Game-Win64.zip",
+        "LIN": "Game-Linux.tar.gz",
+        "LIN_SRV": "GameServer-Linux.tar.gz",
+        "WIN_SRV": "GameServer-Win64.zip",
+    }
+    values = {f"{key}_FILE": name for key, name in names.items()}
+    values |= {f"{key}_SHA": digit * 64 for key, digit in zip(names, "abcd", strict=True)}
+    values |= {
+        "REPO": NOTES_REPO,
+        "REPO_NAME": "game",
+        "SHA": "b" * 40,
+        "MODE": mode,
+        "TAG": TAG,
+        "PREVIOUS_TAG": "",
+        "ENGINE_VER": "5.9",
+        "ENDPOINT": "https://s3.example/",
+        "CONSOLE_URL": "",
+        "BUCKET": "unreal",
+        "SCREENS": "null",
+        "KEEP_DEV": "5",
+    }
+    return subprocess.run(
+        [_bash(), "-e", "step.sh"],
+        cwd=tmp_path,
+        env=os.environ | values | env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("console", ["", "https://console.example"])
+def test_ue_release_publish_step_links(tmp_path: Path, console: str) -> None:
+    result = _publish(tmp_path, CONSOLE_URL=console)
+    assert result.returncode == 0, result.stderr
+    prefix = CONSOLE_API if console else f"https://s3.example/unreal/game/{TAG}/"
+    notes = (tmp_path / "notes.md").read_text("utf-8")
+    links = dict(re.findall(r"\*\*(\w+)\*\*: \[.+?\]\((.+?)\)", notes))
+    assert links == {
+        "Win64": f"{prefix}Game-Win64.zip",
+        "Linux": f"{prefix}Game-Linux.tar.gz",
+        "LinuxServer": f"{prefix}GameServer-Linux.tar.gz",
+        "Win64Server": f"{prefix}GameServer-Win64.zip",
+    }
+    calls = (tmp_path / "calls.txt").read_text("utf-8").splitlines()
+    kinds = [" ".join(call.split()[:3]) for call in calls if not call.startswith("gh api")]
+    assert kinds == [
+        "uv run --script",
+        "gh release view",
+        "gh release create",
+        "gh release upload",
+        "uv run --script",
+    ]
+    check, prune = (
+        ue_artifacts.build_parser().parse_args(shlex.split(call)[4:])
+        for call in (calls[0], calls[-1])
+    )
+    assert (check.command, check.repo_name, check.label) == ("check", "game", TAG)
+    assert sorted(check.file) == [
+        "Game-Linux.tar.gz",
+        "Game-Win64.zip",
+        "GameServer-Linux.tar.gz",
+        "GameServer-Win64.zip",
+    ]
+    assert (prune.command, prune.repo, prune.repo_name) == ("prune", NOTES_REPO, "game")
+    assert (prune.bucket, prune.keep, prune.dry_run) == ("unreal", 5, False)
+
+
+def test_ue_release_publish_checks_uploads_before_tagging() -> None:
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-release.yml").read_text(encoding="utf-8")
+    names = re.findall(r"      - name: (.+)", text.split("\n  publish:\n")[1])
+    assert names.index("업로드 파일 확인") < names.index("정식판 주석 태그 생성")
+
+
+def test_ue_release_publish_step_skips_absent_targets(tmp_path: Path) -> None:
+    result = _publish(tmp_path, mode="release", LIN_SRV_FILE="", WIN_SRV_FILE="", WIN_FILE="")
+    assert result.returncode == 0, result.stderr
+    assert "Server" not in (tmp_path / "notes.md").read_text("utf-8")
+    calls = (tmp_path / "calls.txt").read_text("utf-8")
+    assert "--file Game-Linux.tar.gz" in calls
+    assert calls.count("--file") == 1
+    assert "prune" not in calls
+
+
+def test_ue_release_publish_step_stops_when_upload_is_gone(tmp_path: Path) -> None:
+    result = _publish(tmp_path, check_code=1)
+    assert result.returncode != 0
+    assert "gh release" not in (tmp_path / "calls.txt").read_text("utf-8")
+
+
 def test_ue_test_report_pass_fail_zero(tmp_path: Path) -> None:
     idx = tmp_path / "index.json"
     junit = tmp_path / "junit.xml"
@@ -1087,6 +1271,21 @@ def test_ue_artifacts_prune_numeric_order_and_protection() -> None:
     )
 
 
+def _release_lines(*tags: str) -> str:
+    """gh api --paginate 출력 대역: 릴리스마다 JSON 한 줄."""
+    return "".join(
+        json.dumps(
+            {
+                "tagName": tag,
+                "isPrerelease": ".dev" in tag,
+                "createdAt": "2026-12-01T00:00:00Z",
+            }
+        )
+        + "\n"
+        for tag in tags
+    )
+
+
 def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
     archive = tmp_path / "Sandbox-Win64-Shipping-0.2.0.dev4-g1234567.zip"
     archive.write_bytes(b"ue-binary-data")
@@ -1116,21 +1315,8 @@ def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
                     "body": f"- **Win64**: [{archive.name}](https://example.invalid/{archive.name})\n  - SHA256: `{up['sha256']}`",
                 }
             )
-        if args[:2] == ["release", "list"]:
-            return json.dumps(
-                [
-                    {
-                        "tagName": "0.2.0.dev4-g1234567",
-                        "isPrerelease": True,
-                        "createdAt": "2026-12-04T00:00:00Z",
-                    },
-                    {
-                        "tagName": "0.2.0.dev1-g0000001",
-                        "isPrerelease": True,
-                        "createdAt": "2026-12-01T00:00:00Z",
-                    },
-                ]
-            )
+        if args[0] == "api":
+            return _release_lines("0.2.0.dev4-g1234567", "0.2.0.dev1-g0000001")
         return ""
 
     pr = ue_artifacts.cmd_promote(
@@ -1250,6 +1436,152 @@ def test_ue_artifacts_upload_promote_prune(tmp_path: Path) -> None:
     )
     assert real["delete_count"] == 1
     assert s3.deleted == ["repo/0.2.0.dev1-g0000001/old.zip"]
+
+
+PRUNE_NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+
+
+def _stored(key: str, *, hours: float | None = 48, size: int = 10) -> dict[str, Any]:
+    """PRUNE_NOW 기준 hours 시간 전에 올라간 객체 (None 이면 시각 없음)."""
+    item: dict[str, Any] = {"Key": key, "Size": size}
+    if hours is not None:
+        item["LastModified"] = PRUNE_NOW - timedelta(hours=hours)
+    return item
+
+
+def _prune_repo(
+    s3: _FakeS3, releases: str | Exception, calls: list[list[str]] | None = None, **options: Any
+) -> dict[str, Any]:
+    def gh(args: list[str]) -> str:
+        if calls is not None:
+            calls.append(args)
+        if args[0] != "api":
+            return ""
+        assert "--paginate" in args
+        if isinstance(releases, Exception):
+            raise releases
+        return releases
+
+    values = {
+        "repo": "org/repo",
+        "repo_name": "repo",
+        "endpoint": "https://example.invalid",
+        "bucket": "unreal",
+        "keep": 5,
+        "dry_run": False,
+    }
+    return ue_artifacts.cmd_prune(
+        Namespace(**(values | options)), s3=s3, gh_runner=gh, now=PRUNE_NOW
+    )
+
+
+def test_ue_artifacts_prune_removes_only_orphan_dev_folders() -> None:
+    kept = [
+        "repo/0.1.0/formal.zip",  # 태그 v0.1.0 의 폴더. 정식판은 릴리스가 없어도 유지
+        "repo/v0.2.0/formal.zip",
+        "repo/v0.9.0/no-release.zip",
+        "repo/v0.3.0.dev7-g7777777/live.zip",
+        "repo/0.3.0.dev6-g6666666/live-old-tag.zip",  # 태그 dev-0.3.0.dev6-g6666666
+        "repo/0.3.0.dev5-g5555555/live-v-tag.zip",  # 태그 v0.3.0.dev5-g5555555
+        "repo/backup/unknown.zip",
+        "repo/v0.3.0.dev1/no-sha.zip",
+        "repo/loose.zip",
+        "repo-2/v0.3.0.dev1-g1111111/other-repo.zip",
+        "v0.3.0.dev1-g1111111/no-repo.zip",
+    ]
+    orphans = [
+        "repo/0.3.0.dev2-g2222222/linux.tar.gz",
+        "repo/v0.3.0.dev3-g3333333/linux.tar.gz",
+        "repo/v0.3.0.dev3-g3333333/win.zip",
+    ]
+    s3 = _FakeS3([_stored(key) for key in kept + orphans])
+    releases = _release_lines(
+        "v0.1.0",
+        "v0.2.0",
+        "v0.3.0.dev7-g7777777",
+        "dev-0.3.0.dev6-g6666666",
+        "v0.3.0.dev5-g5555555",
+    )
+
+    dry = _prune_repo(s3, releases, dry_run=True)
+    assert s3.deleted == []
+    result = _prune_repo(s3, releases)
+    assert dry["orphans"] == result["orphans"]
+    assert sorted(s3.deleted) == orphans
+    assert [item["Key"] for item in s3.objects] == kept
+    assert (result["delete_count"], result["delete"]) == (0, [])
+    assert result["orphans"] == {
+        "delete_count": 2,
+        "reclaimed_bytes": 30,
+        "delete": [
+            {"label": "0.3.0.dev2-g2222222", "s3_objects": 1, "size_bytes": 10},
+            {"label": "v0.3.0.dev3-g3333333", "s3_objects": 2, "size_bytes": 20},
+        ],
+        "recent": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("hours", "deleted"),
+    [([24.1], True), ([24], True), ([23.9], False), ([48, 1], False), ([48, None], False)],
+)
+def test_ue_artifacts_prune_keeps_recent_orphans(
+    hours: list[float | None], deleted: bool
+) -> None:
+    folder = "v0.3.0.dev3-g3333333"
+    s3 = _FakeS3([_stored(f"repo/{folder}/{i}.zip", hours=h) for i, h in enumerate(hours)])
+    orphans = _prune_repo(s3, "")["orphans"]
+    assert (s3.objects == []) is deleted
+    assert orphans["delete_count"] == int(deleted)
+    assert orphans["recent"] == ([] if deleted else [folder])
+
+
+def test_ue_artifacts_prune_separates_old_releases_from_orphans() -> None:
+    """모의 실행에서는 초과 릴리스의 파일이 남아 있어도 릴리스 없는 폴더로 세지 않음."""
+    tags = [f"v0.3.0.dev{n}-g{n}{n}{n}{n}{n}{n}{n}" for n in range(1, 4)]
+    s3 = _FakeS3([_stored(f"repo/{tag}/a.zip") for tag in tags])
+    result = _prune_repo(s3, _release_lines(*tags[1:]), keep=1, dry_run=True)
+    assert [item["tag"] for item in result["delete"]] == [tags[1]]
+    assert [item["label"] for item in result["orphans"]["delete"]] == [tags[0]]
+
+
+@pytest.mark.parametrize(
+    ("releases", "options", "error"),
+    [
+        (subprocess.CalledProcessError(1, "gh"), {}, subprocess.CalledProcessError),
+        ("not json\n", {}, ValueError),
+        ("", {"repo": "org/other"}, ValueError),
+        ("", {"repo_name": ""}, ValueError),
+        ("", {"repo": "", "repo_name": ""}, ValueError),
+    ],
+)
+def test_ue_artifacts_prune_deletes_nothing_when_unsure(
+    releases: str | Exception, options: dict[str, Any], error: type[Exception]
+) -> None:
+    s3 = _FakeS3([_stored("repo/v0.3.0.dev3-g3333333/a.zip")])
+    with pytest.raises(error):
+        _prune_repo(s3, releases, **options)
+    assert s3.deleted == []
+
+
+@pytest.mark.parametrize(
+    "releases", ["", _release_lines("v0.3.0.dev3-g3333333", "v0.3.0.dev4-g4444444")]
+)
+def test_ue_artifacts_prune_reports_refused_deletes(releases: str) -> None:
+    s3 = _FakeS3([_stored("repo/v0.3.0.dev3-g3333333/a.zip")])
+    s3.refuse_delete = True
+    calls: list[list[str]] = []
+    with pytest.raises(OSError, match="AccessDenied"):
+        _prune_repo(s3, releases, calls, keep=1)
+    assert [args[0] for args in calls] == ["api"]  # 파일이 남으면 릴리스도 유지
+
+
+def test_ue_artifacts_check_finds_missing_uploads() -> None:
+    s3 = _FakeS3([_stored("repo/v0.3.0/Game.zip")])
+    args = {"repo_name": "repo", "label": "v0.3.0", "endpoint": "", "bucket": "unreal"}
+    assert ue_artifacts.cmd_check(Namespace(**args, file=["Game.zip"]), s3=s3)["ok"] is True
+    with pytest.raises(FileNotFoundError, match="Game.tar.gz"):
+        ue_artifacts.cmd_check(Namespace(**args, file=["Game.zip", "Game.tar.gz"]), s3=s3)
 
 
 def test_ue_artifacts_prepare_archive_dir(tmp_path: Path) -> None:
@@ -1406,6 +1738,8 @@ def test_ue_init_repo_lifecycle(tmp_path: Path) -> None:
     )
     assert "'!v*.dev*'" in rel_yml
     assert "pull-requests: read" in rel_yml
+    assert "artifacts_console_url: ${{ vars.ARTIFACTS_CONSOLE_URL }}" in rel_yml
+    assert created["optional_variables"] == ["ARTIFACTS_CONSOLE_URL"]
     pr_yml = (tmp_path / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
     assert "UE_CACHE_ACCESS_KEY: ${{ secrets.UE_CACHE_READ_ACCESS_KEY }}" in pr_yml
     assert "UE_CACHE_SECRET_KEY: ${{ secrets.UE_CACHE_READ_SECRET_KEY }}" in pr_yml

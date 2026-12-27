@@ -406,12 +406,21 @@ def render_changes(
     return "\n\n".join(parts)
 
 
-def render_downloads(engine_version: str, assets: list[Asset]) -> str:
+def console_download_url(console_url: str, bucket: str, key: str) -> str:
+    """로그인한 브라우저에서 바로 받아지는 MinIO 콘솔 링크."""
+    base = f"{console_url.rstrip('/')}/api/v1/buckets/{quote(bucket, safe='')}/objects/download"
+    return f"{base}?prefix={quote(key, safe='')}"
+
+
+def render_downloads(engine_version: str, assets: list[Asset], console_url: str = "") -> str:
     """다운로드 절 생성 (줄 형식은 ue_artifacts.py promote 가 해석)."""
     lines = [f"## 다운로드 (UE {engine_version})"]
     for asset in assets:
         lines.append(f"- **{asset.platform}**: [{asset.filename}]({asset.url})")
         lines.append(f"  - SHA256: `{asset.sha256}`")
+    if console_url and assets:
+        login = f"[MinIO 콘솔]({console_url.rstrip('/')})에 로그인한 뒤 링크를 다시 누르세요."
+        lines.append(f"\n다운로드할 때 오류가 나오면 {login}")
     return "\n".join(lines)
 
 
@@ -424,9 +433,10 @@ def build_notes(
     assets: list[Asset],
     gh: GhRunner = _run_gh,
     screen_source: ScreenSource | None = None,
+    console_url: str = "",
 ) -> str:
     """Release 본문 생성. 조회에 실패해도 다운로드 절은 항상 포함."""
-    downloads = render_downloads(engine_version, assets) + "\n"
+    downloads = render_downloads(engine_version, assets, console_url) + "\n"
     try:
         prs = pull_requests(fetch_commits(repo, previous_tag, sha, gh))
         bodies = fetch_bodies(repo, prs[:MAX_PR_QUERIES], gh)
@@ -483,6 +493,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="다운로드 파일 (반복 가능)",
     )
     parser.add_argument(
+        "--console-url",
+        type=str.strip,
+        default="",
+        help="MinIO 콘솔 주소. 있으면 URL 대신 콘솔 링크 사용 (--bucket·--key-prefix 필요)",
+    )
+    parser.add_argument("--bucket", default="", help="콘솔 링크의 S3 버킷 이름")
+    parser.add_argument("--key-prefix", default="", help="콘솔 링크의 폴더 (<저장소>/<태그>)")
+    parser.add_argument(
         "--screens",
         type=_screens_argument,
         help="ue_config.py 출력의 screens 객체 JSON (있으면 바뀐 기준 화면 포함)",
@@ -500,15 +518,29 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """CLI 진입점."""
     _utf8_streams()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    assets = [Asset(*values) for values in args.asset]
+    if args.console_url:
+        if not (args.bucket and args.key_prefix):
+            parser.error("--console-url 에는 --bucket 과 --key-prefix 필요")
+        assets = [
+            asset._replace(
+                url=console_download_url(
+                    args.console_url, args.bucket, f"{args.key_prefix}/{asset.filename}"
+                )
+            )
+            for asset in assets
+        ]
     notes = build_notes(
         args.repo,
         args.tag,
         args.previous_tag,
         args.sha,
         args.engine_version,
-        [Asset(*values) for values in args.asset],
+        assets,
         screen_source=ScreenSource(args.screens_repo, args.screens) if args.screens else None,
+        console_url=args.console_url,
     )
     try:
         args.output.write_bytes(notes.encode("utf-8"))

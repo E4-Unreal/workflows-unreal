@@ -2341,6 +2341,68 @@ def test_ue_screens_run_retries_without_packages_and_drops_keys(
     assert "local" in summary.read_text(encoding="utf-8-sig")
 
 
+def _workflow_step(name: str) -> str:
+    """ue-screens-cache.yml 단계의 run 본문."""
+    text = (SCRIPTS_DIR.parent / ".github/workflows/ue-screens-cache.yml").read_text(
+        encoding="utf-8"
+    )
+    step = text.split(f"      - name: {name}\n", 1)[1].split("\n      - name: ", 1)[0]
+    body = step.split("        run: |\n", 1)[1]
+    return "\n".join(line.removeprefix(" " * 10) for line in body.splitlines())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 러너용 PowerShell 단계")
+@pytest.mark.parametrize("output", [True, False], ids=["output", "empty"])
+@pytest.mark.parametrize("keys", [True, False], ids=["shared", "local"])
+@pytest.mark.parametrize(
+    ("step", "command"), [("셰이더 입력 키 비교", "fresh"), ("셰이더 캐시 교체", "save")]
+)
+def test_ue_screens_cache_workflow_steps_run_script(
+    tmp_path: Path, step: str, command: str, keys: bool, output: bool
+) -> None:
+    """단계 본문을 PowerShell 로 실행해 uv 인자와 빈 결과 처리 확인."""
+    calls = tmp_path / "calls.txt"
+    result = '{"fresh": false, "key": "k", "reason": "r", "bytes": 1, "seconds": 1}'
+    fakes = f"""function docker {{ $global:LASTEXITCODE = 0; "sha256:1" }}
+function uv {{
+  $args | Out-File -FilePath '{calls}' -Encoding utf8
+  $global:LASTEXITCODE = 0
+  {f"'{result}'" if output else ""}
+}}
+"""
+    script = tmp_path / "step.ps1"
+    script.write_text(fakes + _workflow_step(step), encoding="utf-8-sig")
+    env = {
+        **os.environ,
+        "IMAGE": "ue:test",
+        "CACHE_ROOT": "D:/cache",
+        "REPO_NAME": "game",
+        "SCREENS_DIR": str(tmp_path),
+        "CACHE_KEY": "k",
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "UE_CACHE_ENDPOINT": SHARED_ENDPOINT if keys else "",
+        "UE_CACHE_ACCESS_KEY": ACCESS_VALUE if keys else "",
+        "UE_CACHE_SECRET_KEY": SECRET_VALUE if keys else "",
+    }
+    shell = "pwsh" if shutil.which("pwsh") else "powershell"
+    done = subprocess.run(
+        [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=120,
+    )
+    assert done.returncode == (0 if output else 1), done.stdout + done.stderr
+    runner = ["--script"] if keys else ["--no-project", "--python", ">=3.11", "python"]
+    expected = ["run", *runner, ".ue-workflows/scripts/ue_screens_cache.py", command]
+    passed = calls.read_text(encoding="utf-8-sig").splitlines()
+    assert passed[: len(expected)] == expected
+    assert f"--endpoint={SHARED_ENDPOINT if keys else ''}" in passed
+
+
 def _head(repo: Path) -> str:
     command = ["git", "-C", str(repo), "rev-parse", "HEAD"]
     done = subprocess.run(command, capture_output=True, encoding="utf-8", check=True, timeout=30)

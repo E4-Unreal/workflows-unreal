@@ -47,6 +47,10 @@ on:
         required: true
       ARTIFACTS_SECRET_KEY:
         required: true
+      DVC_ACCESS_KEY:
+        required: false
+      DVC_SECRET_KEY:
+        required: false
 
 concurrency:
   group: ue-release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && github.run_id || format('cut-{0}', github.ref)) || github.ref }}
@@ -194,14 +198,24 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader || true
           git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
 
-      - name: uv 준비 (사전 빌드용)
-        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
+      - name: uv 준비 (사전 빌드·DVC 용)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' || fromJSON(needs.plan.outputs.config).dvc_targets }}
         run: |
           set -euo pipefail
           if ! command -v uv >/dev/null 2>&1; then
             curl -LsSf https://astral.sh/uv/install.sh | sh
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON --endpoint "$DVC_ENDPOINT"
 
       - name: Linux 호스트 사전 빌드 (release.pre_build_linux)
         if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
@@ -539,6 +553,17 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader 2>$null
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON "--endpoint=$env:DVC_ENDPOINT"
 
       - name: Win64 호스트 사전 빌드 (release.pre_build_windows)
         if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_windows != '' }}
@@ -900,14 +925,24 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader || true
           git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
 
-      - name: uv 준비 (사전 빌드용)
-        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
+      - name: uv 준비 (사전 빌드·DVC 용)
+        if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' || fromJSON(needs.plan.outputs.config).dvc_targets }}
         run: |
           set -euo pipefail
           if ! command -v uv >/dev/null 2>&1; then
             curl -LsSf https://astral.sh/uv/install.sh | sh
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON --endpoint "$DVC_ENDPOINT"
 
       - name: Linux 호스트 사전 빌드 (release.pre_build_linux)
         if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_linux != '' }}
@@ -1155,6 +1190,17 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader 2>$null
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON "--endpoint=$env:DVC_ENDPOINT"
 
       - name: Win64 호스트 사전 빌드 (release.pre_build_windows)
         if: ${{ fromJSON(needs.plan.outputs.config).release_pre_build_windows != '' }}

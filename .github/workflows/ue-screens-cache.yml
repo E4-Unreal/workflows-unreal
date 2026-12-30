@@ -19,7 +19,7 @@ on:
         type: string
         default: arc-linux-low
       artifacts_endpoint:
-        description: 공유 화면 캐시 S3(MinIO) 주소 (비우거나 UE_CACHE_* 시크릿이 없으면 러너 로컬 캐시만 사용)
+        description: S3(MinIO) 주소. 공유 화면 캐시(비우거나 UE_CACHE_* 시크릿이 없으면 러너 로컬 캐시만 사용)와 ue.toml [dvc] 내려받기(필수)에 사용
         required: false
         type: string
         default: ''
@@ -33,6 +33,10 @@ on:
       UE_CACHE_ACCESS_KEY:
         required: false
       UE_CACHE_SECRET_KEY:
+        required: false
+      DVC_ACCESS_KEY:
+        required: false
+      DVC_SECRET_KEY:
         required: false
 
 permissions:
@@ -203,6 +207,17 @@ jobs:
           $line = if ($checked.fresh) { "화면 촬영 셰이더 캐시 최신, 갱신 생략" } else { "화면 촬영 셰이더 캐시 갱신: $($checked.reason)" }
           Write-Host $line
           $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: DVC 에셋 내려받기
+        if: ${{ steps.key.outputs.fresh != 'true' && fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON "--endpoint=$env:DVC_ENDPOINT"
 
       - name: 에디터 빌드 및 화면 테스트
         if: ${{ steps.key.outputs.fresh != 'true' }}

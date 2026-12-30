@@ -3220,7 +3220,13 @@ def test_ue_release_prebuild_cache_isolated_between_client_and_server() -> None:
 
 def test_ue_ci_python_job_has_no_secrets() -> None:
     job = _job("test-python")
-    assert "secrets." not in job and "token:" not in job
+    # 예외는 [dvc] 읽기 키뿐이며 PR 명령보다 앞선 내려받기 단계에만 전달
+    steps = job.split("      - name: ")
+    [pull] = [step for step in steps if "secrets." in step]
+    assert pull.startswith("DVC 에셋 내려받기")
+    assert re.findall(r"secrets\.(\w+)", pull) == ["DVC_ACCESS_KEY", "DVC_SECRET_KEY"]
+    assert steps.index(pull) < next(i for i, step in enumerate(steps) if step.startswith("Python 테스트"))
+    assert "token:" not in job
     assert job.count("persist-credentials: false") == 2
     permissions = job.split("    permissions:\n", 1)[1].split("    steps:", 1)[0]
     lines = permissions.strip().splitlines()

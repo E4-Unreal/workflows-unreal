@@ -23,6 +23,9 @@ OPTIONAL_SECRETS = [
     "DIST_APP_ID",
     "DIST_APP_PRIVATE_KEY",
     "SUBMODULES_TOKEN",
+    # ue.toml [dvc] 를 켠 저장소의 에셋 읽기 키: pr.yml, release.yml
+    "DVC_ACCESS_KEY",
+    "DVC_SECRET_KEY",
     # 공유 화면 캐시: READ 는 pr.yml, WRITE 는 screens-cache.yml
     "UE_CACHE_READ_ACCESS_KEY",
     "UE_CACHE_READ_SECRET_KEY",
@@ -94,6 +97,8 @@ jobs:
       SUBMODULES_TOKEN: ${{ secrets.SUBMODULES_TOKEN }}
       UE_CACHE_ACCESS_KEY: ${{ secrets.UE_CACHE_READ_ACCESS_KEY }}
       UE_CACHE_SECRET_KEY: ${{ secrets.UE_CACHE_READ_SECRET_KEY }}
+      DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+      DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
 """
 
 RELEASE_YML = """name: release
@@ -140,6 +145,8 @@ jobs:
       ARTIFACTS_ACCESS_KEY: ${{ secrets.ARTIFACTS_ACCESS_KEY }}
       ARTIFACTS_SECRET_KEY: ${{ secrets.ARTIFACTS_SECRET_KEY }}
       SUBMODULES_TOKEN: ${{ secrets.SUBMODULES_TOKEN }}
+      DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+      DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
 """
 
 PRUNE_YML = """name: prune
@@ -275,6 +282,11 @@ def render_ue_toml(
         'light = "arc-linux-low"\n'
         'linux = "arc-linux-xlarge"\n'
         'windows = "vm-windows-xlarge"\n'
+        "\n"
+        "# 큰 에셋을 DVC 로 둘 때만 켬 (시크릿 DVC_ACCESS_KEY, DVC_SECRET_KEY 필요)\n"
+        "# [dvc]\n"
+        "# enabled = true\n"
+        f'# targets = ["{proj_name}/Content"]\n'
     )
 
 

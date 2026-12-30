@@ -27,6 +27,7 @@ TOP_KEYS = {
     "changes",
     "python",
     "server",
+    "dvc",
 }
 SECTION_KEYS: dict[str, set[str]] = {
     "ci": {"targets", "run_tests", "skip_markers"},
@@ -47,6 +48,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     "changes": {"docs", "python_only", "unreal_inputs"},
     "python": {"tests"},
     "server": {"targets"},
+    "dvc": {"enabled", "targets"},
 }
 
 SCREENS_MAP_RE = re.compile(r"/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+")
@@ -202,6 +204,21 @@ def _screens(raw: dict[str, Any], ci_targets: list[str], uproject: str) -> dict[
     }
 
 
+def _dvc_targets(raw: dict[str, Any]) -> list[str]:
+    """[dvc] 를 켰을 때 내려받을 경로. 꺼져 있으면 빈 목록."""
+    dvc = _section(raw, "dvc")
+    enabled = _require_bool(dvc.get("enabled", False), "dvc.enabled")
+    targets = [
+        _require_repo_path(item, "dvc.targets")
+        for item in _require_str_list(dvc.get("targets", []), "dvc.targets")
+    ]
+    if not enabled:
+        return []
+    if not targets:
+        raise ConfigError("dvc.targets 검증 실패: enabled = true 면 비어 있지 않은 배열 필요")
+    return targets
+
+
 def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
     """원시 TOML 딕셔너리 검증 및 기본값 채움."""
     _check_unknown_keys(raw, TOP_KEYS, "ue.toml 최상위")
@@ -313,6 +330,10 @@ def parse_config(raw: dict[str, Any], repo_root: Path | None = None) -> dict[str
         server = _section(raw, "server")
         server_targets = _require_targets(server.get("targets", ["Linux"]), "server.targets")
         config["server"] = {"targets": server_targets}
+    if "dvc" in raw:
+        dvc_targets = _dvc_targets(raw)
+        if dvc_targets:  # 꺼진 저장소의 출력은 그대로 유지
+            config["dvc_targets"] = dvc_targets
     return config
 
 

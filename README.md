@@ -14,6 +14,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체와 릴리스 없는 개발판 폴더 수동 정리 (`ue.toml` 연동) |
 | `.github/workflows/build-ue-windows-image.yml` | UE Windows 컨테이너 이미지 빌드 |
 | `.github/workflows/sync-ue-image.yml` | UE Linux 컨테이너 이미지 미러링 |
+| `scripts/ue_dvc_pull.py` | `ue.toml [dvc] targets` 를 S3(MinIO)에서 내려받기 |
 | `scripts/ue_config.py` | `.github/config/ue.toml` 파싱 및 스키마 검증 (`--no-check-uproject` 지원) |
 | `scripts/ue_changes.py` | PR 의 언리얼 검사 생략(문서·파이썬만 변경) 판정 (`[changes]` 저장소만). 릴리스의 개발판 생략도 같은 규칙 |
 | `scripts/ue_python_tests.py` | `[python] tests` 명령 실행·결과 요약 |
@@ -86,6 +87,12 @@ unreal_inputs = ["tools/data/**", "docs/planning/**"]
 tests = ["uvx --with pytest-xdist pytest -q -n auto tests"]
 
 # 선택. 전용 데디케이티드 서버(TargetType.Server) 빌드·패키징 대상 (생략 시 비활성)
+# 선택. 큰 에셋을 DVC 로 둔 저장소만 (아래 "DVC 에셋" 절)
+# [dvc]
+# enabled = true                      # 기본 false
+# targets = ["MyGame/Content"]        # 저장소 안 상대 경로만 (끝 / 없이)
+
+# 선택. 전용 서버
 # [server]
 # targets = ["Linux"]  # 허용: "Linux", "Win64" (Win64 는 build-ue-windows-image.yml with_server=true 이미지 필요)
 ```
@@ -187,6 +194,20 @@ jobs:
 - 해시에 컨테이너 이미지 ID 가 들어가므로 러너마다 이미지가 다르면 매번 갱신합니다. `셰이더 입력 키 비교` 단계 로그의 이미지 ID 로 비교합니다.
 - 키는 화면 테스트·키 비교·교체 단계에만 넘기고 컨테이너를 띄우기 전에 지웁니다. 읽기·쓰기 키를 나눠도 저장소에 push 할 수 있는 사람은 워크플로를 고쳐 둘 다 꺼낼 수 있으므로, 이 분리는 실수를 막는 용도입니다.
 
+## DVC 에셋 (선택)
+
+`ue.toml` 의 `[dvc] enabled = true` 인 저장소만 빌드·테스트·파이썬 검사·패키지·화면 캐시 job 이 `targets` 를 내려받습니다(`scripts/ue_dvc_pull.py`, `dvc[s3]` 3.67.1 고정, 폴더는 `--recursive`). 절이 없거나 꺼져 있으면 해당 step 은 건너뜁니다.
+
+호출 저장소에 필요한 것:
+
+- 커밋된 `.dvc/config` 의 기본 원격(`[core] remote`)과 `url = s3://버킷/경로`. CI 는 이 두 값만 읽고, 내려받는 동안 설정 파일 전체를 새로 써서 `endpointurl`·`profile` 같은 나머지 값과 `config.local` 은 쓰지 않습니다.
+- 접속 주소는 입력 `artifacts_endpoint`(변수 `ARTIFACTS_ENDPOINT`).
+- 읽기 전용 키 시크릿 `DVC_ACCESS_KEY`·`DVC_SECRET_KEY` 를 `pr.yml`·`release.yml`(화면 캐시를 쓰면 `screens-cache.yml`도)의 `secrets:` 로 전달합니다. 없으면 job 이 실패하며, fork·Dependabot PR 은 시크릿을 받지 못해 실패합니다.
+- `dvc import`(`deps` 가 있는 `.dvc`)는 거부합니다.
+- 키는 내려받기 step 의 환경에만 둡니다. 다만 같은 job 에서 뒤에 도는 PR 코드(파이썬 테스트·빌드)가 러너 관리자 권한을 얻으면 러너 프로세스 메모리에서 읽을 수 있고, push 권한이 있는 사람은 워크플로를 고쳐 꺼낼 수 있습니다. 그래서 `dvc` 버킷만 읽는 키를 씁니다.
+
+`[dvc]` 를 모르는 이전 `v1` 은 설정 검증에서 실패하므로, `v1` 이 이 기능을 포함한 판으로 옮겨진 뒤에 켭니다.
+
 ## 새 프로젝트 도입
 
 ```bash
@@ -235,4 +256,5 @@ python3 scripts/ue_init_repo.py \
 - Variables: `UE_REGISTRY`, `ARTIFACTS_ENDPOINT`
 - 선택 Variables: `ARTIFACTS_CONSOLE_URL` (아티팩트 버킷이 비공개일 때 Release 다운로드 링크에 쓸 MinIO 콘솔 주소)
 - Secrets: `UE_REGISTRY_USER`, `UE_REGISTRY_TOKEN`, `ARTIFACTS_ACCESS_KEY`, `ARTIFACTS_SECRET_KEY`
+- `[dvc]` 저장소 Secrets: `DVC_ACCESS_KEY`, `DVC_SECRET_KEY` (읽기 전용)
 - 선택 Secrets: `DIST_APP_ID`, `DIST_APP_PRIVATE_KEY` (PR 자동 병합 후 `release.yml` 자동 실행용 GitHub App), `SUBMODULES_TOKEN` (비공개 플러그인 서브모듈 체크아웃용), `UE_CACHE_READ_ACCESS_KEY`·`UE_CACHE_READ_SECRET_KEY` (`pr.yml` 의 공유 화면 캐시 읽기), `UE_CACHE_WRITE_ACCESS_KEY`·`UE_CACHE_WRITE_SECRET_KEY` (`screens-cache.yml` 의 공유 화면 캐시 갱신)

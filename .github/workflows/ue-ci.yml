@@ -43,7 +43,7 @@ on:
         type: string
         default: arc-linux-low
       artifacts_endpoint:
-        description: 공유 화면 캐시 S3(MinIO) 주소 (비우거나 UE_CACHE_* 시크릿이 없으면 러너 로컬 캐시만 사용)
+        description: S3(MinIO) 주소. 공유 화면 캐시(비우거나 UE_CACHE_* 시크릿이 없으면 러너 로컬 캐시만 사용)와 ue.toml [dvc] 내려받기(필수)에 사용
         required: false
         type: string
         default: ''
@@ -61,6 +61,10 @@ on:
       UE_CACHE_ACCESS_KEY:
         required: false
       UE_CACHE_SECRET_KEY:
+        required: false
+      DVC_ACCESS_KEY:
+        required: false
+      DVC_SECRET_KEY:
         required: false
 
 permissions:
@@ -259,6 +263,25 @@ jobs:
           git -C app submodule update --init --recursive
           git -C app config --unset-all http.https://github.com/.extraheader || true
           git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
+
+      - name: uv 준비 (DVC 에셋)
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON --endpoint "$DVC_ENDPOINT"
 
       - name: Linux UE 이미지 준비 (로컬 캐시 우선)
         env:
@@ -473,6 +496,17 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader 2>$null
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON "--endpoint=$env:DVC_ENDPOINT"
 
       - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
         shell: pwsh
@@ -704,7 +738,7 @@ jobs:
     runs-on: ${{ inputs.runner_light }}
     timeout-minutes: 20
     permissions:
-      contents: read # PR 의 명령을 실행하므로 읽기만, 시크릿 미전달
+      contents: read # PR 의 명령을 실행하므로 읽기만, 시크릿은 PR 명령 실행 전 내려받기 단계에만 전달
     steps:
       - name: 공용 스크립트 체크아웃
         uses: actions/checkout@v4
@@ -731,6 +765,25 @@ jobs:
           if [ "$HEAD_SHA" != "$BASE_SHA" ]; then
             git -C app -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-ff "$HEAD_SHA"
           fi
+
+      - name: uv 준비 (DVC 에셋)
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON --endpoint "$DVC_ENDPOINT"
 
       - name: Python 테스트
         env:
@@ -791,6 +844,25 @@ jobs:
           git -C app submodule update --init --recursive
           git -C app config --unset-all http.https://github.com/.extraheader || true
           git -C app submodule foreach --recursive 'git config --unset-all http.https://github.com/.extraheader || true'
+
+      - name: uv 준비 (DVC 에셋)
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        run: |
+          set -euo pipefail
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON --endpoint "$DVC_ENDPOINT"
 
       - name: Linux UE 이미지 준비 (로컬 캐시 우선)
         env:
@@ -945,6 +1017,22 @@ jobs:
           git -C app config --unset-all http.https://github.com/.extraheader 2>$null
           git -C app submodule foreach --recursive "git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true" 2>$null
           $global:LASTEXITCODE = 0
+
+      - name: uv 준비 (DVC 에셋)
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        shell: pwsh
+        run: ./.ue-workflows/scripts/ue_setup_uv.ps1
+
+      - name: DVC 에셋 내려받기
+        if: ${{ fromJSON(needs.plan.outputs.config).dvc_targets }}
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          CONFIG_JSON: ${{ needs.plan.outputs.config }}
+          DVC_ENDPOINT: ${{ inputs.artifacts_endpoint }}
+          DVC_ACCESS_KEY: ${{ secrets.DVC_ACCESS_KEY }}
+          DVC_SECRET_KEY: ${{ secrets.DVC_SECRET_KEY }}
+        run: uv run --no-config --script .ue-workflows/scripts/ue_dvc_pull.py --repo app --config-env CONFIG_JSON "--endpoint=$env:DVC_ENDPOINT"
 
       - name: Win64 UE 이미지 준비 (로컬 캐시 우선)
         shell: pwsh

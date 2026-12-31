@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 from argparse import Namespace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -29,6 +29,7 @@ import ue_changes
 import ue_config
 import ue_init_repo
 import ue_inject_version
+import ue_pr_pass
 import ue_python_tests
 import ue_release_notes
 import ue_release_plan
@@ -3434,3 +3435,226 @@ def test_ue_release_asset_registry_cache_saved_after_package_on_default_branch()
     assert "$cfg.cache_enabled" in guard
     assert '$env:REF_NAME -eq "refs/heads/$env:DEFAULT_BRANCH"' in guard
     assert "Move-Item -Path $assetNew -Destination $assetCache" in text[save:]
+
+
+PASS_HEAD = "a" * 40
+PASS_BASE = "b" * 40
+PASS_WF = "c" * 40
+PASS_URL = "https://github.com/E4-Unreal/game/actions/runs/1"
+PASS_NOW = datetime(2026, 12, 31, tzinfo=UTC)
+
+
+class _Response(io.BytesIO):
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class _StatusApi:
+    """커밋 상태 API 대역. 요청을 모으고 정해 둔 본문이나 오류를 반환."""
+
+    def __init__(self, body: Any = None, error: Exception | None = None) -> None:
+        self.body, self.error = [] if body is None else body, error
+        self.requests: list[Any] = []
+
+    def __call__(self, request: Any, timeout: float) -> _Response:
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        raw = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
+        return _Response(raw)
+
+
+def _verified(**changes: Any) -> dict[str, Any]:
+    status = {
+        "context": "ci-verified",
+        "state": "success",
+        "description": f"base={PASS_BASE} wf={PASS_WF}",
+        "target_url": PASS_URL,
+        "created_at": "2026-12-30T00:00:00Z",
+        "creator": {"login": "github-actions[bot]"},
+    }
+    return {**status, **changes}
+
+
+def _queue(description: str, state: str = "failure") -> dict[str, Any]:
+    return {"context": "merge-queue", "state": state, "description": description}
+
+
+def _pass_argv(command: str, *extra: str) -> list[str]:
+    return [
+        command,
+        "--repo", "E4-Unreal/game",
+        "--head", PASS_HEAD,
+        "--base", PASS_BASE,
+        "--workflow-sha", PASS_WF,
+        *extra,
+    ]
+
+
+def _pass_check(
+    api: _StatusApi, capsys: pytest.CaptureFixture[str], *extra: str
+) -> dict[str, Any]:
+    assert ue_pr_pass.main(_pass_argv("check", *extra), opener=api, now=PASS_NOW) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_ue_pr_pass_hit_writes_outputs_and_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "secret-token")
+    api = _StatusApi([_verified()])
+    out, md = tmp_path / "out.txt", tmp_path / "summary.md"
+    result = _pass_check(api, capsys, "--github-output", str(out), "--summary", str(md))
+    assert result["hit"] is True
+    assert out.read_text(encoding="utf-8").splitlines() == ["hit=true", f"run_url={PASS_URL}"]
+    assert PASS_URL in md.read_text(encoding="utf-8")
+    [request] = api.requests
+    assert f"/repos/E4-Unreal/game/commits/{PASS_HEAD}/statuses" in request.full_url
+    assert request.get_header("Authorization") == "Bearer secret-token"
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        [],
+        [_queue(f"cancelled base={PASS_BASE}")],
+        [_verified(state="failure")],
+        [_verified(description=f"base={'d' * 40} wf={PASS_WF}")],
+        [_verified(description=f"base={PASS_BASE} wf={'d' * 40}")],
+        [_verified(description="base=b wf=c")],
+        [_verified(created_at="2026-12-23T23:59:59Z")],
+        [_verified(created_at="어제")],
+        [_verified(created_at=None)],
+        [_verified(creator={"login": "someone"})],
+        [_verified(creator=None)],
+        [_verified(target_url="javascript:alert(1)")],
+        [_verified(state="failure"), _verified()],
+        [_queue(f"failed base={PASS_BASE} 검사 실패"), _verified()],
+        [_queue(f"failed base={PASS_BASE[:7]} 검사 실패", "error"), _verified()],
+    ],
+)
+def test_ue_pr_pass_misses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], statuses: list[dict[str, Any]]
+) -> None:
+    out, md = tmp_path / "out.txt", tmp_path / "summary.md"
+    api = _StatusApi(statuses)
+    result = _pass_check(api, capsys, "--github-output", str(out), "--summary", str(md))
+    assert result["hit"] is False
+    assert out.read_text(encoding="utf-8").splitlines() == ["hit=false", "run_url="]
+    assert not md.exists()
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        [_verified(), _queue(f"failed base={PASS_BASE} 검사 실패")],
+        [_queue(f"failed base={'d' * 40} 검사 실패"), _verified()],
+        [_queue(f"cancelled base={PASS_BASE} 취소·시간 초과"), _verified()],
+        [_queue(f"merge-failed base={PASS_BASE} 병합 거절"), _verified()],
+        [_verified(created_at="2026-12-24T00:00:00Z")],
+    ],
+)
+def test_ue_pr_pass_hit_despite_unrelated_statuses(
+    capsys: pytest.CaptureFixture[str], statuses: list[dict[str, Any]]
+) -> None:
+    assert _pass_check(_StatusApi(statuses), capsys)["hit"] is True
+
+
+def test_ue_pr_pass_force_skips_lookup(capsys: pytest.CaptureFixture[str]) -> None:
+    api = _StatusApi([_verified()])
+    assert _pass_check(api, capsys, "--force", "true")["hit"] is False
+    assert api.requests == []
+
+
+@pytest.mark.parametrize(
+    "api",
+    [
+        _StatusApi(error=OSError("연결 거부")),
+        _StatusApi(error=TimeoutError()),
+        _StatusApi(b"<html>"),
+        _StatusApi({"message": "Not Found"}),
+        _StatusApi(["x"]),
+    ],
+)
+def test_ue_pr_pass_api_error_is_warning_and_miss(
+    capsys: pytest.CaptureFixture[str], api: _StatusApi
+) -> None:
+    assert ue_pr_pass.main(_pass_argv("check"), opener=api, now=PASS_NOW) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["hit"] is False
+    assert "::warning" in captured.err
+
+
+def test_ue_pr_pass_record_then_check(capsys: pytest.CaptureFixture[str]) -> None:
+    api = _StatusApi({})
+    argv = _pass_argv("record", "--run-url", PASS_URL)
+    assert ue_pr_pass.main(argv, opener=api, now=PASS_NOW) == 0
+    assert json.loads(capsys.readouterr().out)["recorded"] is True
+    [request] = api.requests
+    assert request.get_method() == "POST"
+    assert request.full_url.endswith(f"/repos/E4-Unreal/game/statuses/{PASS_HEAD}")
+    body = json.loads(request.data)
+    assert len(body["description"]) <= 140
+    stored = _verified(**body)
+    assert _pass_check(_StatusApi([stored]), capsys)["hit"] is True
+
+
+def test_ue_pr_pass_record_failure_is_only_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    api = _StatusApi(error=OSError("403"))
+    argv = _pass_argv("record", "--run-url", PASS_URL)
+    assert ue_pr_pass.main(argv, opener=api, now=PASS_NOW) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["recorded"] is False
+    assert "::warning" in captured.err
+
+
+@pytest.mark.parametrize("flag", ["--head", "--base", "--workflow-sha"])
+def test_ue_pr_pass_rejects_bad_sha(flag: str) -> None:
+    argv = _pass_argv("check")
+    argv[argv.index(flag) + 1] = ""
+    with pytest.raises(SystemExit) as exc:
+        ue_pr_pass.main(argv, opener=_StatusApi(), now=PASS_NOW)
+    assert exc.value.code == 2
+
+
+def test_ue_ci_plan_skips_checks_when_already_passed() -> None:
+    plan = _job("plan")
+    assert "statuses: read" in plan
+    steps = re.split(r"\n      - name: ", plan.split("\n    steps:", 1)[1])[1:]
+    names = [step.split("\n", 1)[0] for step in steps]
+    reuse = next(i for i, step in enumerate(steps) if "id: reuse" in step)
+    assert names[:reuse] == ["공용 스크립트 체크아웃", "공용 워크플로 커밋 확인"]
+    assert "if: ${{ needs.prepare.result == 'success' }}" in steps[reuse]
+    assert "continue-on-error: true" in steps[reuse]
+    for source in ("inputs.run_windows_test", "inputs.clean_cache", "github.run_attempt > 1"):
+        assert source in steps[reuse]
+    for step in steps[reuse + 1 :]:
+        assert "if: ${{ steps.reuse.outputs.hit != 'true' }}" in step
+    assert "reused: ${{ steps.reuse.outputs.hit }}" in plan
+    assert "workflow_sha: ${{ steps.tools.outputs.workflow_sha }}" in plan
+    assert "fromJSON(steps.cfg.outputs.config)." not in plan
+
+
+def test_ue_ci_record_pass_only_after_checked_draft() -> None:
+    record = _job("record-pass")
+    condition = record.split("    if: >-", 1)[1].split("    runs-on:", 1)[0]
+    jobs = ("test-linux", "test-win64", "test-python", "build-linux-server", "build-win64-server")
+    for job in jobs:
+        assert re.search(rf"needs: \[[^\]]*\b{job}\b", record)
+        for status in ("success", "skipped"):
+            assert f"needs.{job}.result == '{status}'" in condition
+    for part in (
+        "!cancelled()",
+        "needs.prepare.result == 'success'",
+        "needs.prepare.outputs.draft == 'true'",
+        "needs.plan.result == 'success'",
+        "needs.plan.outputs.reused != 'true'",
+    ):
+        assert part in condition
+    assert "statuses: write" in record
+    assert "timeout-minutes: 5" in record
+    assert "concurrency:" not in record
+    assert "record-pass" not in _job("merge")

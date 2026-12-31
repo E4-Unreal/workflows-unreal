@@ -8,7 +8,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 
 | 경로 | 역할 |
 |---|---|
-| `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python` / 선택 `build-linux-server`·`build-win64-server`) 및 squash 병합 |
+| `.github/workflows/ue-ci.yml` | PR 병합 검사(`prepare` → `plan` → `test-linux` / 선택 `test-win64` / 선택 `test-python` / 선택 `build-linux-server`·`build-win64-server`) 및 squash 병합. 초안에서 통과한 같은 조합은 검사 생략 |
 | `.github/workflows/ue-release.yml` | `main` 개발판(최신 N개 보관)·버전 자동 주입·정식판 캐시 기반 재빌드·태그 push 전체 빌드·MinIO 업로드 |
 | `.github/workflows/ue-screens-cache.yml` | 발행 뒤 화면 테스트용 셰이더 캐시 갱신. 셰이더 입력이 같으면 생략 |
 | `.github/workflows/ue-prune-dev.yml` | 오래된 개발판 Release·태그·S3 객체와 릴리스 없는 개발판 폴더 수동 정리 (`ue.toml` 연동) |
@@ -28,6 +28,7 @@ UE 5.x 컨테이너 기반 공용 재사용 CI/CD 워크플로 저장소입니�
 | `scripts/ue_run_tests.py`, `scripts/ue_run_tests.ps1` | 자동화 테스트를 에디터 여러 개에 나눠 실행(Win64). 컨테이너 안에서 엔진에 든 파이썬으로 실행 |
 | `scripts/ue_test_report.py` | UE `TestResults/index.json` 판정, JUnit XML 변환, Step Summary 마크다운 요약 (`[ci] skip_markers` 가 있으면 건너뜀 수 집계) |
 | `scripts/ue_test_proof.py` | PR 테스트 통과 기록 저장(`record`)·배포 전 조회(`check`) |
+| `scripts/ue_pr_pass.py` | 초안 PR 검사 통과 조합의 커밋 상태(`ci-verified`) 기록(`record`)·조회(`check`) |
 | `scripts/ue_artifacts.py` | S3(MinIO) 멀티파트 업로드·발행 전 파일 확인·개발판 정리 |
 | `scripts/ue_create_tag.sh` | 정식 Release 직전 주석 태그 `vX.Y.Z` 생성 |
 
@@ -246,6 +247,12 @@ python3 scripts/ue_init_repo.py \
 - **Win64 PR 검사**: `[ci] targets` 에 `"Win64"` 를 넣으면 PR 에서 Linux 와 나란히 Win64 에디터 빌드·NullRHI 테스트를 돌리고, 둘 다 통과해야 병합합니다. Windows 러너가 한 대라 새 프로젝트 기본값은 `["Linux"]` 입니다.
 - **Win64 테스트 워커 분산**: `scripts/ue_run_tests.py` 가 에디터 N개(컨트롤러 포함)를 내장 TCP 메시징으로 묶어 테스트를 나눠 실행합니다. N 은 러너의 코어·메모리로 계산하며(16코어에서 메모리 16 GiB 면 3, 32 GiB 면 6) `ue.toml` 설정은 없습니다. 계산식과 상수의 근거는 스크립트 머리에 있습니다. 리포트의 참여 워커가 시작한 수보다 적거나 워커가 도중에 끝나거나 모든 프로세스의 로그가 5분 동안 그대로면 실패합니다. 종료 코드는 테스트 실패 1, 실행 실패 3 입니다. 워커별 로그는 `TestResults/logs/`, 요약은 `TestResults/run.json` 과 Step Summary 에 남습니다. Linux 검사는 에디터 1개 그대로입니다. 로컬 실행:
   `python scripts/ue_run_tests.py --engine "C:\Program Files\Epic Games\UE_5.9\Engine" --project <프로젝트>.uproject --filter <필터> --results <폴더>` (`--workers` 로 수 지정)
+- **초안 검사 재사용**: 초안 PR 의 검사가 모두 통과하면 head 커밋에 `ci-verified` 상태(`base=<main> wf=<공용 워크플로 커밋>`, 통과 실행 링크)를 남깁니다. 초안을 해제한 실행에서 아래가 모두 맞으면 검사를 생략하고 바로 병합합니다.
+  - 최신 `ci-verified` 가 성공이고 작성자가 `github-actions[bot]`
+  - 기록의 main·공용 워크플로 커밋이 지금과 같고, 기록이 7일 이내(같은 태그의 엔진 이미지 교체 대비)
+  - 기록 뒤에 같은 main 의 `merge-queue` 검사 실패(`failed base=...`)가 없음
+
+  강제로 다시 검사하려면 실행 화면의 "Re-run all jobs" 를 쓰거나 `run_windows_test`·`clean_cache` 로 실행합니다. 조회에 실패하면 전체 검사를 합니다. 기록의 `wf` 는 `workflows_ref` 의 커밋이므로 호출 파일의 `uses: ...@<ref>` 와 `workflows_ref` 를 같은 값으로 둡니다(기본 둘 다 `v1`). 초안 검사가 **도는 중에** 해제하면 그 실행이 취소되고 처음부터 다시 돕니다.
 - **배포 테스트 생략**: PR 테스트가 통과하면 OS 별로 러너 로컬 캐시(`/ue-ddc/proof/`, `<windows_cache_root>\proof\`)에 기록을 남깁니다. 배포 때 소스 트리·UE 이미지·`test_filter`·공용 워크플로 커밋이 모두 같은 기록이 있으면 자동화 테스트만 건너뛰고 원래 PR 실행 주소를 요약에 남깁니다(에디터 컴파일·패키징은 그대로). 기록이 없거나 30일이 지났거나 `clean_cache = true` 면 배포에서 테스트합니다. 기록은 러너 노드별이라 PR 과 배포가 다른 노드에서 돌면 다시 테스트합니다.
 - **개발판 생략**: 기본 브랜치 push 에서 가장 가까운 조상 릴리스 태그(정식판·개발판) 이후 바뀐 파일이 모두 문서면 개발판을 만들지 않습니다. 문서는 `[changes]` 가 있으면 PR 검사와 같은 규칙(`docs` + `python_only`, `unreal_inputs`·기준 화면·`ue.toml` 제외)에 `.github/workflows/` 를 더한 것이고, 절이 없으면 `docs/`, `.github/workflows/`, `*.md`(모든 폴더)입니다. 실행 요약에 비교한 태그와 문서 밖 첫 변경 경로를 적습니다. 기준 태그가 없거나 비교에 실패하면 배포하며, 정식판·수동 실행·이미 배포된 커밋의 재실행에는 적용하지 않습니다. 테스트나 패키지가 `.md` 파일을 읽는 프로젝트라면 그 변경만으로는 개발판이 나오지 않는 점에 주의합니다.
 - **컴파일 병렬도**: UBT 가 코어 수와 액션당 메모리(2 GB)로 정합니다. 예전 `engine.max_parallel_actions` 는 효과가 없어 더 쓰지 않으며, 기존 `ue.toml` 에 남아 있어도 오류는 나지 않습니다.

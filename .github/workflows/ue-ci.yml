@@ -100,6 +100,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      statuses: read # 초안 검사 통과 기록(ci-verified) 조회
     outputs:
       base_sha: ${{ steps.merge.outputs.base_sha }}
       head_sha: ${{ steps.merge.outputs.head_sha }}
@@ -113,8 +114,10 @@ jobs:
       run_win64_server: ${{ steps.resolve.outputs.run_win64_server }}
       docs_only: ${{ steps.changes.outputs.docs_only }}
       run_python: ${{ steps.resolve.outputs.run_python }}
-      runner_linux: ${{ fromJSON(steps.cfg.outputs.config).runner_linux }}
-      runner_windows: ${{ fromJSON(steps.cfg.outputs.config).runner_windows }}
+      reused: ${{ steps.reuse.outputs.hit }}
+      workflow_sha: ${{ steps.tools.outputs.workflow_sha }}
+      runner_linux: ${{ fromJSON(steps.cfg.outputs.config || '{}').runner_linux }}
+      runner_windows: ${{ fromJSON(steps.cfg.outputs.config || '{}').runner_windows }}
     steps:
       - name: 공용 스크립트 체크아웃
         uses: actions/checkout@v4
@@ -124,7 +127,37 @@ jobs:
           path: .ue-workflows
           persist-credentials: false
 
+      - name: 공용 워크플로 커밋 확인
+        id: tools
+        run: |
+          set -euo pipefail
+          workflow_sha="$(git -C .ue-workflows rev-parse HEAD)"
+          echo "workflow_sha=${workflow_sha}" >> "$GITHUB_OUTPUT"
+
+      # 같은 head·main·공용 워크플로가 이미 통과했으면 아래 step 과 검사 job 생략, 병합만 진행
+      - name: 초안 검사 통과 조합 조회
+        id: reuse
+        if: ${{ needs.prepare.result == 'success' }}
+        continue-on-error: true # 조회 실패는 전체 검사로 진행
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          WORKFLOW_SHA: ${{ steps.tools.outputs.workflow_sha }}
+          FORCE: ${{ inputs.run_windows_test || inputs.clean_cache || github.run_attempt > 1 }}
+        run: |
+          python3 .ue-workflows/scripts/ue_pr_pass.py check \
+            --repo "$REPO" \
+            --head "$HEAD_SHA" \
+            --base "$BASE_SHA" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --force "$FORCE" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
       - name: 대상 저장소 체크아웃
+        if: ${{ steps.reuse.outputs.hit != 'true' }}
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.base_sha || github.event.repository.default_branch || 'main' }}
@@ -133,6 +166,7 @@ jobs:
           persist-credentials: false
 
       - name: base + head 병합 검증
+        if: ${{ steps.reuse.outputs.hit != 'true' }}
         id: merge
         env:
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha || github.sha }}
@@ -149,10 +183,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: ue.toml 검증
+        if: ${{ steps.reuse.outputs.hit != 'true' }}
         id: cfg
         run: python3 .ue-workflows/scripts/ue_config.py --repo app --github-output "$GITHUB_OUTPUT"
 
       - name: 변경 분류 (문서·파이썬만 변경 판정)
+        if: ${{ steps.reuse.outputs.hit != 'true' }}
         id: changes
         env:
           CONFIG_JSON: ${{ steps.cfg.outputs.config }}
@@ -167,6 +203,7 @@ jobs:
             --base "$BASE_SHA" --pr-number "$PR_NUMBER" --github-output "$GITHUB_OUTPUT" "${args[@]}"
 
       - name: 엔진 버전 및 타겟 해석
+        if: ${{ steps.reuse.outputs.hit != 'true' }}
         id: resolve
         env:
           CONFIG_JSON: ${{ steps.cfg.outputs.config }}
@@ -1131,6 +1168,51 @@ jobs:
         run: |
           docker rm -f "$env:CONTAINER_BASE-server-pkg" *> $null
           $global:LASTEXITCODE = 0
+
+  record-pass:
+    needs: [prepare, plan, test-linux, test-win64, test-python, build-linux-server, build-win64-server]
+    # 초안에서 실제로 검사해 모두 통과한 실행만 기록. merge 의 concurrency 대기열(대기 1개)과 분리
+    if: >-
+      ${{ !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.prepare.outputs.draft == 'true'
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.reused != 'true'
+      && (needs.test-linux.result == 'success' || needs.test-linux.result == 'skipped')
+      && (needs.test-win64.result == 'success' || needs.test-win64.result == 'skipped')
+      && (needs.test-python.result == 'success' || needs.test-python.result == 'skipped')
+      && (needs.build-linux-server.result == 'success' || needs.build-linux-server.result == 'skipped')
+      && (needs.build-win64-server.result == 'success' || needs.build-win64-server.result == 'skipped') }}
+    runs-on: ${{ inputs.runner_light }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write # ci-verified 커밋 상태
+    steps:
+      - name: 공용 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Unreal/workflows-unreal
+          ref: ${{ needs.plan.outputs.workflow_sha }}
+          path: .ue-workflows
+          persist-credentials: false
+
+      - name: 초안 검사 통과 기록
+        continue-on-error: true # 기록 실패는 초안 해제 뒤 다시 검사할 뿐이라 검사 결과에 영향 없음
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          WORKFLOW_SHA: ${{ needs.plan.outputs.workflow_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 .ue-workflows/scripts/ue_pr_pass.py record \
+            --repo "$REPO" \
+            --head "$HEAD_SHA" \
+            --base "$BASE_SHA" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --run-url "$RUN_URL"
 
   merge:
     needs: [prepare, plan, test-linux, test-win64, test-python, build-linux-server, build-win64-server]

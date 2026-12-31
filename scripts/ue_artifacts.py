@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,16 @@ ORPHAN_MIN_AGE = timedelta(hours=24)
 RELEASE_FIELDS = (
     ".[] | {tagName: .tag_name, isPrerelease: .prerelease, createdAt: .created_at} | tojson"
 )
+
+
+# gh 일시 오류 재시도 간격 (초). 시도 횟수 = 간격 수 + 1
+GH_RETRY_DELAYS = (2.0, 5.0)
+sleep = time.sleep
+run_command = subprocess.run
+
+
+class GhError(RuntimeError):
+    """gh 실행 실패. 메시지에 gh 의 오류 문구 포함."""
 
 
 def _utf8_streams() -> None:
@@ -183,15 +194,39 @@ def _delete_objects(s3: Any, bucket: str, objects: list[dict[str, Any]]) -> None
 
 
 def _run_gh(args: list[str]) -> str:
-    proc = subprocess.run(
+    proc = run_command(
         ["gh", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        check=True,
+        check=False,
         timeout=60,
     )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or "오류 문구 없음"
+        raise GhError(f"gh {' '.join(args[:3])} 실패 (exit {proc.returncode}): {detail}")
     return proc.stdout
+
+
+def _delete_release(gh_runner: Any, repo: str, tag: str) -> None:
+    """Release 와 태그 삭제. 앞선 시도에서 Release 만 지워졌으면 태그만 삭제."""
+    release_args = ["release", "delete", tag, "-R", repo, "--yes", "--cleanup-tag"]
+    tag_args = ["api", "-X", "DELETE", f"repos/{repo}/git/refs/tags/{tag}"]
+    command = release_args
+    for delay in (*GH_RETRY_DELAYS, None):
+        try:
+            gh_runner(command)
+            return
+        except (GhError, subprocess.TimeoutExpired) as exc:
+            reason = str(exc).lower()
+            if command is tag_args and "reference does not exist" in reason:
+                return
+            if delay is None:
+                raise
+            if "release not found" in reason:
+                command = tag_args
+            print(f"{tag} 삭제 재시도 ({delay:g}초 뒤): {exc}", file=sys.stderr)
+            sleep(delay)
 
 
 def cmd_upload(args: argparse.Namespace, s3: Any | None = None) -> dict[str, Any]:
@@ -499,7 +534,7 @@ def cmd_prune(
         total_reclaimed += size_sum
         if not args.dry_run:
             _delete_objects(client, args.bucket, objs)
-            gh_runner(["release", "delete", tag, "-R", args.repo, "--yes", "--cleanup-tag"])
+            _delete_release(gh_runner, args.repo, tag)
         deleted.append(
             {
                 "tag": tag,

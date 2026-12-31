@@ -1476,6 +1476,69 @@ def _prune_repo(
     )
 
 
+def _prune_with_delete_errors(
+    monkeypatch: pytest.MonkeyPatch, errors: list[str | None]
+) -> tuple[list[list[str]], list[float]]:
+    """삭제 호출마다 errors 를 차례로 내는 gh 로 개발판 1개 정리 (None 이면 성공)."""
+    waits: list[float] = []
+    monkeypatch.setattr(ue_artifacts, "sleep", waits.append)
+    releases = _release_lines("v0.3.0.dev2-g2222222", "v0.3.0.dev1-g1111111")
+    pending = iter(errors)
+    deletes: list[list[str]] = []
+
+    def gh(args: list[str]) -> str:
+        if "--paginate" in args:
+            return releases
+        deletes.append(args)
+        if (message := next(pending)) is not None:
+            raise ue_artifacts.GhError(message)
+        return ""
+
+    ue_artifacts.cmd_prune(
+        Namespace(
+            repo="org/repo",
+            repo_name="repo",
+            endpoint="https://example.invalid",
+            bucket="unreal",
+            keep=1,
+            dry_run=False,
+        ),
+        s3=_FakeS3([]),
+        gh_runner=gh,
+        now=PRUNE_NOW,
+    )
+    return deletes, waits
+
+
+def test_prune_retries_transient_release_delete_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    deletes, waits = _prune_with_delete_errors(monkeypatch, ["HTTP 502", None])
+    assert [args[:2] for args in deletes] == [["release", "delete"]] * 2
+    assert len(waits) == 1
+
+
+@pytest.mark.parametrize("tag_error", [None, "Reference does not exist (HTTP 422)"])
+def test_prune_removes_leftover_tag_when_release_is_gone(
+    monkeypatch: pytest.MonkeyPatch, tag_error: str | None
+) -> None:
+    deletes, _ = _prune_with_delete_errors(
+        monkeypatch, ["HTTP 502", "release not found", tag_error]
+    )
+    assert deletes[-1][:3] == ["api", "-X", "DELETE"]
+    assert deletes[-1][-1].endswith("/git/refs/tags/v0.3.0.dev1-g1111111")
+
+
+def test_prune_reports_gh_message_after_last_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ue_artifacts.GhError, match="HTTP 403"):
+        _prune_with_delete_errors(monkeypatch, ["HTTP 403"] * 3)
+
+
+def test_run_gh_error_includes_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    failed = subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="HTTP 403: denied\n")
+    monkeypatch.setattr(ue_artifacts, "run_command", lambda *_a, **_k: failed)
+    with pytest.raises(ue_artifacts.GhError, match="HTTP 403: denied"):
+        ue_artifacts._run_gh(["release", "delete", "v1"])
+
+
 def test_ue_artifacts_prune_removes_only_orphan_dev_folders() -> None:
     kept = [
         "repo/0.1.0/formal.zip",  # 태그 v0.1.0 의 폴더. 정식판은 릴리스가 없어도 유지
